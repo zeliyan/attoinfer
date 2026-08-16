@@ -1,0 +1,76 @@
+import hashlib
+import os
+from dataclasses import dataclass
+from transformers import AutoConfig
+
+
+@dataclass(slots=True)
+class Config:
+    # ---- Basics ----
+    model: str
+    max_num_batched_tokens: int = 16384
+    max_num_seqs: int = 512
+    max_model_len: int = 4096
+    gpu_memory_utilization: float = 0.9
+    tensor_parallel_size: int = 1
+    enforce_eager: bool = False
+    hf_config: AutoConfig | None = None
+    eos: int = -1
+    kvcache_block_size: int = 256   # GPU paged granularity; must be a multiple of 256 for FA-2
+    num_kvcache_blocks: int = -1
+
+    # ---- KV Cache optimization ----
+    kvcache_chunk_size: int = 64    # reuse granularity for CPU/disk tiers, decoupled from the GPU page size
+    cpu_cache_gb: float = 0.0       # 0 = CPU tier disabled
+    disk_cache_path: str | None = None
+    disk_cache_gb: float = 0.0      # 0 = disk tier disabled
+    kv_storage_codec: str = "none"  # none | int8 | int4; offload tiers only, does not affect resident GPU KV
+    enable_nonprefix_reuse: bool = False
+    recompute_ratio: float = 0.15   # selective recompute ratio for non-prefix reuse (CacheBlend)
+    nonprefix_min_chunks: int = 2   # skip the non-prefix path if fewer chunks than this are hit
+
+    # ---- Weight offloading ----
+    weight_offload_gb: float = 0.0  # weight bytes offloaded to host, 0 = all resident
+    vram_budget_gb: float = 0.0     # 0 = fall back to gpu_memory_utilization; >0 overrides it to emulate edge VRAM
+
+    # ---- Speculative decoding ----
+    spec_mode: str = "none"         # none | eagle (two-level) | hier (three-level, with W4A8 intermediate)
+    eagle_path: str | None = None
+    ea_num_iter: int = 6            # EAGLE-3 drafting rounds
+    ea_topk_per_iter: int = 10      # top-k expansion per round
+    tree_size: int = 60             # pruned draft-tree nodes, must be <= 64 (one node per u64 mask row)
+    min_draft_length: int = 8       # minimum length of the sequence draft
+    w4a8_backend: str = "qqq"       # qqq | qoq_group | qoq_chn
+
+    def __post_init__(self):
+        assert os.path.isdir(self.model)
+        assert self.kvcache_block_size % 256 == 0
+        assert 1 <= self.tensor_parallel_size <= 8
+
+        assert self.kvcache_block_size % self.kvcache_chunk_size == 0, "chunk must divide page"
+        assert self.kv_storage_codec in ("none", "int8", "int4")
+        assert 0.0 <= self.recompute_ratio <= 1.0
+
+        assert self.spec_mode in ("none", "eagle", "hier")
+        assert self.tree_size <= 64, "a u64 packed mask can only represent 64 nodes per row"
+        assert self.w4a8_backend in ("qqq", "qoq_group", "qoq_chn")
+        # Edge-device positioning: the speculative path does not support TP
+        assert self.spec_mode == "none" or self.tensor_parallel_size == 1
+
+        self.hf_config = AutoConfig.from_pretrained(self.model)
+        self.max_model_len = min(self.max_model_len, self.hf_config.max_position_embeddings)
+
+    @property
+    def model_uid(self) -> str:
+        c = self.hf_config
+        head_dim = getattr(c, "head_dim", c.hidden_size // c.num_attention_heads)
+        sig = (f"{c.model_type}|{c.num_hidden_layers}|{c.num_key_value_heads}|{head_dim}"
+               f"|{c.vocab_size}|{c.dtype}|tp{self.tensor_parallel_size}")
+        return hashlib.sha256(sig.encode()).hexdigest()[:16]
+
+    @property
+    def kv_bytes_per_token(self) -> int:
+        c = self.hf_config
+        head_dim = getattr(c, "head_dim", c.hidden_size // c.num_attention_heads)
+        num_kv_heads = c.num_key_value_heads // self.tensor_parallel_size
+        return 2 * c.num_hidden_layers * num_kv_heads * head_dim * c.dtype.itemsize
