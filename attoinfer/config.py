@@ -3,6 +3,8 @@ import os
 from dataclasses import dataclass
 from transformers import AutoConfig
 
+from attoinfer.kvcache.codec import GROUP_SIZE, codec_nbytes
+
 
 @dataclass(slots=True)
 class Config:
@@ -61,6 +63,11 @@ class Config:
 
         self.hf_config = AutoConfig.from_pretrained(self.model)
         self.max_model_len = min(self.max_model_len, self.hf_config.max_position_embeddings)
+        head_dim = getattr(self.hf_config, "head_dim",
+                           self.hf_config.hidden_size // self.hf_config.num_attention_heads)
+        if self.kv_storage_codec != "none":
+            assert self.kvcache_chunk_size % GROUP_SIZE == 0
+            assert head_dim % GROUP_SIZE == 0
 
     @property
     def model_uid(self) -> str:
@@ -72,7 +79,12 @@ class Config:
 
     @property
     def chunk_nbytes(self) -> int:
-        return self.kv_bytes_per_token * self.kvcache_chunk_size
+        c = self.hf_config
+        head_dim = getattr(c, "head_dim", c.hidden_size // c.num_attention_heads)
+        return codec_nbytes(self.kv_storage_codec, c.num_hidden_layers,
+                            self.kvcache_chunk_size,
+                            c.num_key_value_heads // self.tensor_parallel_size,
+                            head_dim, c.dtype.itemsize)
 
     @property
     def cpu_cache_chunks(self) -> int:

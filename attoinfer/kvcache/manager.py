@@ -16,12 +16,14 @@ class MatchPlan:
 class KVCacheManager:
     
     def __init__(self, num_blocks: int, block_size: int, model_uid: str = "",
-                 chunk_size: int = 64, chunk_nbytes: int = 0, cpu_tier=None, disk_tier=None):
+                 chunk_size: int = 64, chunk_nbytes: int = 0, cpu_tier=None,
+                 disk_tier=None, codec: str = "none"):
         self.block_size = block_size
         self.chunk_size = chunk_size
         self.chunk_nbytes = chunk_nbytes
         self.chunks_per_block = block_size // chunk_size
         self.model_uid = model_uid
+        self.codec = codec
         self.index = CacheIndex()
         self.pool = BlockPool(num_blocks, self.index.evict)
         self.cpu = cpu_tier
@@ -126,7 +128,7 @@ class KVCacheManager:
             start = j * self.chunk_size
             key = CacheKey(self.model_uid, chain[j], 0, self.chunk_size)
             plan.remote.append((tier, ChunkMeta(key, (start, start + self.chunk_size),
-                                                "none", self.chunk_nbytes), storage_id))
+                                                self.codec, self.chunk_nbytes), storage_id))
 
     def _chain(self, seq: Sequence) -> list[int]:
         num_chunks = seq.num_tokens // self.chunk_size

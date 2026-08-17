@@ -17,11 +17,13 @@ class Scheduler:
         self.chunk_size = config.kvcache_chunk_size
         cpu = CpuTier(config.cpu_cache_chunks) if config.cpu_cache_chunks else None
         disk = (DiskTier(config.disk_cache_path, config.disk_cache_chunks,
-                         config.model_uid, config.kvcache_chunk_size)
+                          config.model_uid, config.kvcache_chunk_size,
+                          config.kv_storage_codec, config.chunk_nbytes)
                 if cpu and config.disk_cache_path and config.disk_cache_chunks else None)
         self.kvcache = KVCacheManager(config.num_kvcache_blocks, config.kvcache_block_size,
-                                      config.model_uid, config.kvcache_chunk_size,
-                                      config.chunk_nbytes, cpu, disk)
+                                       config.model_uid, config.kvcache_chunk_size,
+                                       config.chunk_nbytes, cpu, disk,
+                                       config.kv_storage_codec)
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
         self.stats = CacheStats()

@@ -132,8 +132,9 @@ class ModelRunner:
                 layer_id += 1
         if config.cpu_cache_chunks:
             self.transfer = TransferEngine(self.kv_cache, config.kvcache_chunk_size,
-                                           config.cpu_cache_chunks, config.disk_cache_path
-                                           if config.disk_cache_chunks else None, self.rank)
+                                            config.cpu_cache_chunks, config.disk_cache_path
+                                            if config.disk_cache_chunks else None, self.rank,
+                                            config.kv_storage_codec)
 
     def prepare_block_tables(self, seqs: list[Sequence]):
         max_len = max(len(seq.block_table) for seq in seqs)

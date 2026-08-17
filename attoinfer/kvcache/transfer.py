@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import torch
 
-from attoinfer.kvcache.kernels import copy_chunks
+from attoinfer.kvcache.codec import create_codec
 
 STAGING_BYTES = 256 << 20
 POOL_BYTES = 1 << 30
@@ -12,22 +12,20 @@ POOL_BYTES = 1 << 30
 class TransferEngine:
 
     def __init__(self, kv_cache: torch.Tensor, chunk_size: int, num_slabs: int,
-                 disk_path: str | None, rank: int):
+                 disk_path: str | None, rank: int, codec: str = "none"):
         self.kv_cache = kv_cache
-        num_layers, num_kv_heads, head_dim = kv_cache.size(1), kv_cache.size(4), kv_cache.size(5)
-        self.chunk_shape = (2, num_layers, chunk_size, num_kv_heads, head_dim)
-        self.chunk_nbytes = 2 * num_layers * chunk_size * num_kv_heads * head_dim * kv_cache.element_size()
+        self.codec = create_codec(codec, kv_cache, chunk_size)
+        self.chunk_nbytes = self.codec.chunk_nbytes
+        self.raw_chunk_nbytes = self.codec.raw_chunk_nbytes
         self.staging_chunks = max(1, STAGING_BYTES // self.chunk_nbytes)
         self.slabs_per_buf = max(1, POOL_BYTES // self.chunk_nbytes)
 
-        self.pool = [torch.empty((min(self.slabs_per_buf, num_slabs - i), *self.chunk_shape),
-                                 dtype=kv_cache.dtype, device="cpu", pin_memory=True)
-                     for i in range(0, num_slabs, self.slabs_per_buf)]
+        self.pool = [self.codec.allocate(min(self.slabs_per_buf, num_slabs - i), "cpu")
+                      for i in range(0, num_slabs, self.slabs_per_buf)]
         self.pool_bytes = [buf.view(torch.uint8).reshape(-1).numpy() for buf in self.pool]
 
-        self.load_stage = torch.empty((self.staging_chunks, *self.chunk_shape),
-                                      dtype=kv_cache.dtype, device=kv_cache.device)
-        self.offload_stage = torch.empty_like(self.load_stage)
+        self.load_stage = self.codec.allocate(self.staging_chunks, kv_cache.device)
+        self.offload_stage = self.codec.allocate(self.staging_chunks, kv_cache.device)
         self.load_stream = torch.cuda.Stream()
         self.offload_stream = torch.cuda.Stream()
         self.gather_event = torch.cuda.Event()
@@ -57,7 +55,7 @@ class TransferEngine:
                 for i, (_, slab, _) in enumerate(batch):
                     self.load_stage[i].copy_(self._slab(slab), non_blocking=True)
                 slots = torch.tensor([op[2] for op in batch], dtype=torch.int32, device="cuda")
-                copy_chunks(self.kv_cache, self.load_stage[:len(batch)], slots, False)
+                self.codec.decode(self.load_stage[:len(batch)], self.kv_cache, slots)
         torch.cuda.current_stream().wait_stream(self.load_stream)
 
     def offload(self, ops: list[tuple[int, int, int]]):
@@ -65,7 +63,7 @@ class TransferEngine:
         with torch.cuda.stream(self.offload_stream):
             for batch in self._batches(ops):
                 slots = torch.tensor([op[2] for op in batch], dtype=torch.int32, device="cuda")
-                copy_chunks(self.kv_cache, self.offload_stage[:len(batch)], slots, True)
+                self.codec.encode(self.kv_cache, self.offload_stage[:len(batch)], slots)
                 self.gather_event.record(self.offload_stream)
                 for i, (_, slab, _) in enumerate(batch):
                     self._slab(slab).copy_(self.offload_stage[i], non_blocking=True)
