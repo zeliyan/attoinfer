@@ -20,9 +20,18 @@ class ChunkMeta:
     nbytes: int
 
 
-def hash_tokens(token_ids: list[int], prefix: int = -1) -> int:
+def hash_tokens(token_ids, prefix: int = -1) -> int:
     h = xxhash.xxh64()
     if prefix != -1:
         h.update(prefix.to_bytes(8, "little"))
     h.update(np.asarray(token_ids, dtype=np.int64).tobytes())
     return h.intdigest()
+
+
+def hash_chain(token_ids: list[int], chunk_size: int, num_chunks: int, prefix: int = -1) -> list[int]:
+    tokens = np.asarray(token_ids[:num_chunks * chunk_size], dtype=np.int64)
+    chain = []
+    for i in range(num_chunks):
+        prefix = hash_tokens(tokens[i * chunk_size:(i + 1) * chunk_size], prefix)
+        chain.append(prefix)
+    return chain

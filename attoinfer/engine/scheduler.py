@@ -3,6 +3,7 @@ from collections import deque
 from attoinfer.config import Config
 from attoinfer.engine.sequence import Sequence, SequenceStatus
 from attoinfer.kvcache.manager import KVCacheManager
+from attoinfer.kvcache.tiers import CpuTier, DiskTier
 from attoinfer.utils.stats import CacheStats
 
 
@@ -13,7 +14,14 @@ class Scheduler:
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.eos = config.eos
         self.block_size = config.kvcache_block_size
-        self.kvcache = KVCacheManager(config.num_kvcache_blocks, config.kvcache_block_size, config.model_uid)
+        self.chunk_size = config.kvcache_chunk_size
+        cpu = CpuTier(config.cpu_cache_chunks) if config.cpu_cache_chunks else None
+        disk = (DiskTier(config.disk_cache_path, config.disk_cache_chunks,
+                         config.model_uid, config.kvcache_chunk_size)
+                if cpu and config.disk_cache_path and config.disk_cache_chunks else None)
+        self.kvcache = KVCacheManager(config.num_kvcache_blocks, config.kvcache_block_size,
+                                      config.model_uid, config.kvcache_chunk_size,
+                                      config.chunk_nbytes, cpu, disk)
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
         self.stats = CacheStats()
@@ -38,14 +46,18 @@ class Scheduler:
                 plan = self.kvcache.lookup(seq)
                 if plan is None:
                     break
-                num_tokens = seq.num_tokens - len(plan.gpu_blocks) * self.block_size
+                num_tokens = seq.num_tokens - self.kvcache.plan_tokens(plan)
             else:
                 num_tokens = seq.num_tokens - seq.num_cached_tokens
             if remaining < num_tokens and scheduled_seqs:  # only allow chunked prefill for the first seq
                 break
             if not seq.block_table:
+                num_remote = {"cpu": 0, "disk": 0}
+                for tier, _, _ in plan.remote:
+                    num_remote[tier.name] += self.chunk_size
                 self.kvcache.materialize(seq, plan)
-                self.stats.record_admit(seq.num_tokens, seq.num_cached_tokens)
+                self.stats.record_admit(seq.num_tokens, len(plan.gpu_blocks) * self.block_size,
+                                        num_remote["cpu"], num_remote["disk"])
             seq.num_scheduled_tokens = min(num_tokens, remaining)
             num_batched_tokens += seq.num_scheduled_tokens
             if seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens:
@@ -80,6 +92,7 @@ class Scheduler:
         seq.is_prefill = True
         self.kvcache.free(seq)
         self.waiting.appendleft(seq)
+        self.stats.record_preempt()
 
     def postprocess(self, seqs: list[Sequence], token_ids: list[int], is_prefill: bool):
         for seq, token_id in zip(seqs, token_ids):

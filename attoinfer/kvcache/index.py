@@ -21,9 +21,6 @@ class CacheIndex:
         entry = self.prefix_index.get(prefix_hash)
         return entry if entry is not None and entry.token_ids == token_ids else None
 
-    def prefix_of(self, block_id: int) -> int:
-        return self.block_prefix.get(block_id, -1)
-
     def insert(self, key: CacheKey, block_id: int, token_ids: list[int]):
         self.evict(block_id)
         self.prefix_index[key.prefix_hash] = Entry(key, block_id, token_ids)

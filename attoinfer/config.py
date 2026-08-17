@@ -49,6 +49,8 @@ class Config:
 
         assert self.kvcache_block_size % self.kvcache_chunk_size == 0, "chunk must divide page"
         assert self.kv_storage_codec in ("none", "int8", "int4")
+        # The disk tier reads through a pinned CPU slab, so it cannot stand alone
+        assert self.disk_cache_gb == 0.0 or self.cpu_cache_gb > 0.0
         assert 0.0 <= self.recompute_ratio <= 1.0
 
         assert self.spec_mode in ("none", "eagle", "hier")
@@ -67,6 +69,18 @@ class Config:
         sig = (f"{c.model_type}|{c.num_hidden_layers}|{c.num_key_value_heads}|{head_dim}"
                f"|{c.vocab_size}|{c.dtype}|tp{self.tensor_parallel_size}")
         return hashlib.sha256(sig.encode()).hexdigest()[:16]
+
+    @property
+    def chunk_nbytes(self) -> int:
+        return self.kv_bytes_per_token * self.kvcache_chunk_size
+
+    @property
+    def cpu_cache_chunks(self) -> int:
+        return int(self.cpu_cache_gb * 2**30) // self.chunk_nbytes
+
+    @property
+    def disk_cache_chunks(self) -> int:
+        return int(self.disk_cache_gb * 2**30) // self.chunk_nbytes
 
     @property
     def kv_bytes_per_token(self) -> int:
