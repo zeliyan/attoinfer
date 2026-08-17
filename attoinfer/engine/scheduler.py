@@ -2,7 +2,7 @@ from collections import deque
 
 from attoinfer.config import Config
 from attoinfer.engine.sequence import Sequence, SequenceStatus
-from attoinfer.engine.block_manager import BlockManager
+from attoinfer.kvcache.manager import KVCacheManager
 from attoinfer.utils.stats import CacheStats
 
 
@@ -13,7 +13,7 @@ class Scheduler:
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.eos = config.eos
         self.block_size = config.kvcache_block_size
-        self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
+        self.kvcache = KVCacheManager(config.num_kvcache_blocks, config.kvcache_block_size, config.model_uid)
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
         self.stats = CacheStats()
@@ -35,17 +35,17 @@ class Scheduler:
             if remaining == 0:
                 break
             if not seq.block_table:
-                num_cached_blocks = self.block_manager.can_allocate(seq)
-                if num_cached_blocks == -1:
+                plan = self.kvcache.lookup(seq)
+                if plan is None:
                     break
-                num_tokens = seq.num_tokens - num_cached_blocks * self.block_size
+                num_tokens = seq.num_tokens - len(plan.gpu_blocks) * self.block_size
             else:
                 num_tokens = seq.num_tokens - seq.num_cached_tokens
             if remaining < num_tokens and scheduled_seqs:  # only allow chunked prefill for the first seq
                 break
             if not seq.block_table:
-                self.block_manager.allocate(seq, num_cached_blocks)
-                self.stats.record_admit(seq.num_tokens, num_cached_blocks * self.block_size)
+                self.kvcache.materialize(seq, plan)
+                self.stats.record_admit(seq.num_tokens, seq.num_cached_tokens)
             seq.num_scheduled_tokens = min(num_tokens, remaining)
             num_batched_tokens += seq.num_scheduled_tokens
             if seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens:
@@ -60,7 +60,7 @@ class Scheduler:
         # decode
         while self.running and len(scheduled_seqs) < self.max_num_seqs:
             seq = self.running.popleft()
-            while not self.block_manager.can_append(seq):
+            while not self.kvcache.can_append(seq):
                 if self.running:
                     self.preempt(self.running.pop())
                 else:
@@ -69,7 +69,7 @@ class Scheduler:
             else:
                 seq.num_scheduled_tokens = 1
                 seq.is_prefill = False
-                self.block_manager.may_append(seq)
+                self.kvcache.may_append(seq)
                 scheduled_seqs.append(seq)
         assert scheduled_seqs
         self.running.extendleft(reversed(scheduled_seqs))
@@ -78,12 +78,12 @@ class Scheduler:
     def preempt(self, seq: Sequence):
         seq.status = SequenceStatus.WAITING
         seq.is_prefill = True
-        self.block_manager.deallocate(seq)
+        self.kvcache.free(seq)
         self.waiting.appendleft(seq)
 
     def postprocess(self, seqs: list[Sequence], token_ids: list[int], is_prefill: bool):
         for seq, token_id in zip(seqs, token_ids):
-            self.block_manager.hash_blocks(seq)
+            self.kvcache.commit(seq)
             seq.num_cached_tokens += seq.num_scheduled_tokens
             seq.num_scheduled_tokens = 0
             if is_prefill and seq.num_cached_tokens < seq.num_tokens:
@@ -91,5 +91,5 @@ class Scheduler:
             seq.append_token(token_id)
             if (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens:
                 seq.status = SequenceStatus.FINISHED
-                self.block_manager.deallocate(seq)
+                self.kvcache.free(seq)
                 self.running.remove(seq)
