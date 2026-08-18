@@ -15,11 +15,13 @@ class CacheStats:
     num_preempted: int = 0
 
     def record_admit(self, prompt_tokens: int, gpu_hit_tokens: int,
-                     cpu_hit_tokens: int = 0, disk_hit_tokens: int = 0) -> None:
+                     cpu_hit_tokens: int = 0, disk_hit_tokens: int = 0,
+                     nonprefix_hit_tokens: int = 0) -> None:
         self.prompt_tokens += prompt_tokens
         self.gpu_hit_tokens += gpu_hit_tokens
         self.cpu_hit_tokens += cpu_hit_tokens
         self.disk_hit_tokens += disk_hit_tokens
+        self.nonprefix_hit_tokens += nonprefix_hit_tokens
         self.num_admitted += 1
 
     def record_preempt(self) -> None:

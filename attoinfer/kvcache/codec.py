@@ -27,7 +27,9 @@ class KVCodec(Protocol):
     def encode(self, kv_cache: torch.Tensor, blobs: torch.Tensor,
                slot_starts: torch.Tensor) -> None: ...
     def decode(self, blobs: torch.Tensor, kv_cache: torch.Tensor,
-               slot_starts: torch.Tensor) -> None: ...
+                slot_starts: torch.Tensor, old_starts: torch.Tensor | None = None,
+                new_starts: torch.Tensor | None = None,
+                rope: torch.Tensor | None = None) -> None: ...
 
 
 class NoneCodec:
@@ -47,8 +49,10 @@ class NoneCodec:
         copy_chunks(kv_cache, blobs, slot_starts, True)
 
     def decode(self, blobs: torch.Tensor, kv_cache: torch.Tensor,
-               slot_starts: torch.Tensor) -> None:
-        copy_chunks(kv_cache, blobs, slot_starts, False)
+                slot_starts: torch.Tensor, old_starts: torch.Tensor | None = None,
+                new_starts: torch.Tensor | None = None,
+                rope: torch.Tensor | None = None) -> None:
+        copy_chunks(kv_cache, blobs, slot_starts, False, old_starts, new_starts, rope)
 
 
 class QuantizedCodec:
@@ -78,9 +82,11 @@ class QuantizedCodec:
                               self.bits, True)
 
     def decode(self, blobs: torch.Tensor, kv_cache: torch.Tensor,
-               slot_starts: torch.Tensor) -> None:
+                slot_starts: torch.Tensor, old_starts: torch.Tensor | None = None,
+                new_starts: torch.Tensor | None = None,
+                rope: torch.Tensor | None = None) -> None:
         quantized_copy_chunks(kv_cache, blobs, slot_starts, self.chunk_size,
-                              self.bits, False)
+                               self.bits, False, old_starts, new_starts, rope)
 
 
 def create_codec(name: str, kv_cache: torch.Tensor, chunk_size: int) -> KVCodec:

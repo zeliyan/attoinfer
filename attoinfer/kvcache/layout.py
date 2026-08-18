@@ -18,6 +18,7 @@ class ChunkMeta:
     positions: tuple[int, int]
     codec: str
     nbytes: int
+    token_ids: tuple[int, ...] = ()
 
 
 def hash_tokens(token_ids, prefix: int = -1) -> int:

@@ -9,6 +9,7 @@ from attoinfer.layers.layernorm import RMSNorm
 from attoinfer.layers.linear import QKVParallelLinear, MergedColumnParallelLinear, RowParallelLinear
 from attoinfer.layers.rotary_embedding import get_rope
 from attoinfer.layers.embed_head import VocabParallelEmbedding, ParallelLMHead
+from attoinfer.utils.context import get_context, select_context
 
 
 class Qwen3Attention(nn.Module):
@@ -24,6 +25,7 @@ class Qwen3Attention(nn.Module):
         qkv_bias: bool = False,
         rope_theta: float = 10000,
         rope_scaling: dict | None = None,
+        layer_id: int = 0,
     ) -> None:
         super().__init__()
         tp_size = dist.get_world_size()
@@ -38,6 +40,7 @@ class Qwen3Attention(nn.Module):
         self.kv_size = self.num_kv_heads * self.head_dim
         self.scaling = self.head_dim ** -0.5
         self.qkv_bias = qkv_bias
+        self.layer_id = layer_id
 
         self.qkv_proj = QKVParallelLinear(
             hidden_size,
@@ -83,9 +86,41 @@ class Qwen3Attention(nn.Module):
             q = self.q_norm(q)
             k = self.k_norm(k)
         q, k = self.rotary_emb(positions, q, k)
+        selected = None
+        context = get_context()
+        if context.blend_mask is not None and self.layer_id == context.blend_layer:
+            slots = context.slot_mapping.to(torch.int64)
+            cached_k = self.attn.k_cache.view(-1, self.num_kv_heads, self.head_dim)[slots]
+            cached_v = self.attn.v_cache.view(-1, self.num_kv_heads, self.head_dim)[slots]
+            scores = ((k.float() - cached_k.float()).square().sum((1, 2))
+                      + (v.float() - cached_v.float()).square().sum((1, 2)))
+            if dist.get_world_size() > 1:
+                dist.all_reduce(scores)
+            required = ~context.blend_mask
+            boundaries = context.cu_seqlens_q
+            required[boundaries[1:] - 1] = True
+            selected_mask = required.clone()
+            for left, right in zip(boundaries[:-1].tolist(), boundaries[1:].tolist()):
+                hit_mask = context.blend_mask[left:right]
+                count = min(int(hit_mask.sum()), int((right - left) * context.recompute_ratio))
+                if count:
+                    chunk_ids = positions[left:right] // context.blend_chunk_size
+                    candidates = chunk_ids[hit_mask].unique()
+                    chunk_scores = torch.stack([
+                        scores[left:right].masked_fill(
+                            ~(hit_mask & (chunk_ids == chunk_id)), -1.0).max()
+                        for chunk_id in candidates])
+                    num_chunks = min(len(candidates),
+                                     (count + context.blend_chunk_size - 1)
+                                     // context.blend_chunk_size)
+                    chosen = candidates[chunk_scores.topk(num_chunks).indices]
+                    selected_mask[left:right] |= hit_mask & torch.isin(chunk_ids, chosen)
+            selected = selected_mask.nonzero().flatten()
+            select_context(selected, positions)
+            q, k, v = q[selected], k[selected], v[selected]
         o = self.attn(q, k, v)
         output = self.o_proj(o.flatten(1, -1))
-        return output
+        return output, selected
 
 
 class Qwen3MLP(nn.Module):
@@ -122,6 +157,7 @@ class Qwen3DecoderLayer(nn.Module):
     def __init__(
         self,
         config: Qwen3Config,
+        layer_id: int,
     ) -> None:
         super().__init__()
         self.self_attn = Qwen3Attention(
@@ -134,6 +170,7 @@ class Qwen3DecoderLayer(nn.Module):
             head_dim=getattr(config, 'head_dim', None),
             rope_theta=getattr(config, "rope_theta", 1000000),
             rope_scaling=getattr(config, "rope_scaling", None),
+            layer_id=layer_id,
         )
         self.mlp = Qwen3MLP(
             hidden_size=config.hidden_size,
@@ -153,10 +190,12 @@ class Qwen3DecoderLayer(nn.Module):
             hidden_states, residual = self.input_layernorm(hidden_states), hidden_states
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
-        hidden_states = self.self_attn(positions, hidden_states)
+        hidden_states, selected = self.self_attn(positions, hidden_states)
+        if selected is not None:
+            residual = residual[selected]
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
         hidden_states = self.mlp(hidden_states)
-        return hidden_states, residual
+        return hidden_states, residual, selected
 
 
 class Qwen3Model(nn.Module):
@@ -167,7 +206,8 @@ class Qwen3Model(nn.Module):
     ) -> None:
         super().__init__()
         self.embed_tokens = VocabParallelEmbedding(config.vocab_size, config.hidden_size)
-        self.layers = nn.ModuleList([Qwen3DecoderLayer(config) for _ in range(config.num_hidden_layers)])
+        self.layers = nn.ModuleList([Qwen3DecoderLayer(config, i)
+                                     for i in range(config.num_hidden_layers)])
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     def forward(
@@ -178,7 +218,9 @@ class Qwen3Model(nn.Module):
         hidden_states = self.embed_tokens(input_ids)
         residual = None
         for layer in self.layers:
-            hidden_states, residual = layer(positions, hidden_states, residual)
+            hidden_states, residual, selected = layer(positions, hidden_states, residual)
+            if selected is not None:
+                positions = positions[selected]
         hidden_states, _ = self.norm(hidden_states, residual)
         return hidden_states
 

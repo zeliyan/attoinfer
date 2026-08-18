@@ -12,11 +12,13 @@ POOL_BYTES = 1 << 30
 class TransferEngine:
 
     def __init__(self, kv_cache: torch.Tensor, chunk_size: int, num_slabs: int,
-                 disk_path: str | None, rank: int, codec: str = "none"):
+                  disk_path: str | None, rank: int, codec: str = "none",
+                  rope: torch.Tensor | None = None):
         self.kv_cache = kv_cache
         self.codec = create_codec(codec, kv_cache, chunk_size)
         self.chunk_nbytes = self.codec.chunk_nbytes
         self.raw_chunk_nbytes = self.codec.raw_chunk_nbytes
+        self.rope = rope
         self.staging_chunks = max(1, STAGING_BYTES // self.chunk_nbytes)
         self.slabs_per_buf = max(1, POOL_BYTES // self.chunk_nbytes)
 
@@ -26,6 +28,8 @@ class TransferEngine:
 
         self.load_stage = self.codec.allocate(self.staging_chunks, kv_cache.device)
         self.offload_stage = self.codec.allocate(self.staging_chunks, kv_cache.device)
+        self.disk_stage = (self.codec.allocate(self.staging_chunks, "cpu")
+                           if disk_path else None)
         self.load_stream = torch.cuda.Stream()
         self.offload_stream = torch.cuda.Stream()
         self.gather_event = torch.cuda.Event()
@@ -35,6 +39,8 @@ class TransferEngine:
 
         self.fd = -1
         self.io = None
+        self.write_futures = {}
+        self.slab_futures = {}
         if disk_path:
             os.makedirs(disk_path, exist_ok=True)
             self.fd = os.open(os.path.join(disk_path, f"shard{rank}.bin"),
@@ -44,24 +50,45 @@ class TransferEngine:
     def before_write(self):
         torch.cuda.current_stream().wait_event(self.gather_event)
 
-    def load(self, ops: list[tuple[int, int, int]]):
-        reads = [(disk_slot, slab) for disk_slot, slab, _ in ops if disk_slot >= 0]
-        if reads:
-            list(self.io.map(lambda a: self._read(*a), reads))
+    def load(self, ops: list[tuple[int, int, int, int, int]]):
         self.load_stream.wait_event(self.gather_event)
         self.load_stream.wait_event(self.d2h_event)
         with torch.cuda.stream(self.load_stream):
             for batch in self._batches(ops):
-                for i, (_, slab, _) in enumerate(batch):
-                    self.load_stage[i].copy_(self._slab(slab), non_blocking=True)
+                reads = [(disk_slot, i) for i, (disk_slot, *_) in enumerate(batch)
+                         if disk_slot >= 0]
+                if reads:
+                    for disk_slot, _ in reads:
+                        future = self.write_futures.get(disk_slot)
+                        if future is not None:
+                            future.result()
+                    list(self.io.map(lambda a: self._read_stage(*a), reads))
+                for i, (disk_slot, slab, *_) in enumerate(batch):
+                    source = self.disk_stage[i] if disk_slot >= 0 else self._slab(slab)
+                    if disk_slot >= 0 and slab >= 0:
+                        future = self.slab_futures.get(slab)
+                        if future is not None:
+                            future.result()
+                        self._slab(slab).copy_(source)
+                    self.load_stage[i].copy_(source, non_blocking=True)
                 slots = torch.tensor([op[2] for op in batch], dtype=torch.int32, device="cuda")
-                self.codec.decode(self.load_stage[:len(batch)], self.kv_cache, slots)
+                old_starts = torch.tensor([op[3] for op in batch], dtype=torch.int64, device="cuda")
+                new_starts = torch.tensor([op[4] for op in batch], dtype=torch.int64, device="cuda")
+                if old_starts.equal(new_starts):
+                    self.codec.decode(self.load_stage[:len(batch)], self.kv_cache, slots)
+                else:
+                    self.codec.decode(self.load_stage[:len(batch)], self.kv_cache, slots,
+                                      old_starts, new_starts, self.rope)
         torch.cuda.current_stream().wait_stream(self.load_stream)
 
     def offload(self, ops: list[tuple[int, int, int]]):
         self.offload_stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(self.offload_stream):
-            for batch in self._batches(ops):
+            for batch in self._batches(ops, self.io is not None):
+                for _, slab, _ in batch:
+                    future = self.slab_futures.get(slab)
+                    if future is not None:
+                        future.result()
                 slots = torch.tensor([op[2] for op in batch], dtype=torch.int32, device="cuda")
                 self.codec.encode(self.kv_cache, self.offload_stage[:len(batch)], slots)
                 self.gather_event.record(self.offload_stream)
@@ -69,18 +96,38 @@ class TransferEngine:
                     self._slab(slab).copy_(self.offload_stage[i], non_blocking=True)
                 self.d2h_event.record(self.offload_stream)
                 if self.io is not None:
+                    event = torch.cuda.Event()
+                    event.record(self.offload_stream)
                     for disk_slot, slab, _ in batch:
                         if disk_slot >= 0:
-                            self.io.submit(self._write, disk_slot, slab, self.d2h_event)
+                            previous = self.write_futures.get(disk_slot)
+                            future = self.io.submit(self._write_after, previous,
+                                                    event, disk_slot, slab)
+                            self.write_futures[disk_slot] = future
+                            self.slab_futures[slab] = future
 
     def close(self):
         if self.io is not None:
             self.io.shutdown(wait=True)
             os.close(self.fd)
 
-    def _batches(self, ops):
-        for i in range(0, len(ops), self.staging_chunks):
-            yield ops[i:i + self.staging_chunks]
+    def _batches(self, ops, unique_storage: bool = False):
+        batch = []
+        slabs = set()
+        disk_slots = set()
+        for op in ops:
+            repeated = (op[1] in slabs or op[0] >= 0 and op[0] in disk_slots)
+            if len(batch) == self.staging_chunks or unique_storage and repeated:
+                yield batch
+                batch = []
+                slabs.clear()
+                disk_slots.clear()
+            batch.append(op)
+            slabs.add(op[1])
+            if op[0] >= 0:
+                disk_slots.add(op[0])
+        if batch:
+            yield batch
 
     def _slab(self, slab: int) -> torch.Tensor:
         return self.pool[slab // self.slabs_per_buf][slab % self.slabs_per_buf]
@@ -89,9 +136,13 @@ class TransferEngine:
         offset = (slab % self.slabs_per_buf) * self.chunk_nbytes
         return self.pool_bytes[slab // self.slabs_per_buf][offset:offset + self.chunk_nbytes]
 
-    def _read(self, disk_slot: int, slab: int):
-        os.preadv(self.fd, [self._slab_bytes(slab)], disk_slot * self.chunk_nbytes)
+    def _read_stage(self, disk_slot: int, stage: int):
+        data = self.disk_stage[stage].view(torch.uint8).reshape(-1).numpy()
+        os.preadv(self.fd, [data], disk_slot * self.chunk_nbytes)
 
-    def _write(self, disk_slot: int, slab: int, event: torch.cuda.Event):
+    def _write_after(self, previous, event: torch.cuda.Event,
+                     disk_slot: int, slab: int):
+        if previous is not None:
+            previous.result()
         event.synchronize()
         os.pwrite(self.fd, self._slab_bytes(slab), disk_slot * self.chunk_nbytes)

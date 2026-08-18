@@ -131,10 +131,11 @@ class ModelRunner:
                 module.v_cache = self.kv_cache[1, layer_id]
                 layer_id += 1
         if config.cpu_cache_chunks:
+            rope = self.model.model.layers[0].self_attn.rotary_emb.cos_sin_cache
             self.transfer = TransferEngine(self.kv_cache, config.kvcache_chunk_size,
                                             config.cpu_cache_chunks, config.disk_cache_path
                                             if config.disk_cache_chunks else None, self.rank,
-                                            config.kv_storage_codec)
+                                            config.kv_storage_codec, rope)
 
     def prepare_block_tables(self, seqs: list[Sequence]):
         max_len = max(len(seq.block_table) for seq in seqs)
@@ -151,6 +152,7 @@ class ModelRunner:
         max_seqlen_k = 0
         slot_mapping = []
         block_tables = None
+        blend_mask = []
         for seq in seqs:
             start = seq.num_cached_tokens
             seqlen_q = seq.num_scheduled_tokens
@@ -158,6 +160,9 @@ class ModelRunner:
             seqlen_k = end
             input_ids.extend(seq[start:end])
             positions.extend(range(start, end))
+            for position in range(start, end):
+                blend_mask.append(any(left <= position < right
+                                      for left, right in seq.nonprefix_ranges))
             cu_seqlens_q.append(cu_seqlens_q[-1] + seqlen_q)
             cu_seqlens_k.append(cu_seqlens_k[-1] + seqlen_k)
             max_seqlen_q = max(seqlen_q, max_seqlen_q)
@@ -175,14 +180,21 @@ class ModelRunner:
                 else:
                     slot_end = seq.block_table[i] * self.block_size + end - i * self.block_size
                 slot_mapping.extend(range(slot_start, slot_end))
-        if cu_seqlens_k[-1] > cu_seqlens_q[-1]:    # prefix cache
+        if cu_seqlens_k[-1] > cu_seqlens_q[-1] or any(blend_mask):    # prefix cache
             block_tables = self.prepare_block_tables(seqs)
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         cu_seqlens_q = torch.tensor(cu_seqlens_q, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         cu_seqlens_k = torch.tensor(cu_seqlens_k, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables)
+        blend_mask = torch.tensor(blend_mask, dtype=torch.bool, pin_memory=True).cuda(non_blocking=True)
+        if not blend_mask.any():
+            blend_mask = None
+        set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
+                    slot_mapping, None, block_tables, blend_mask,
+                    self.config.recompute_ratio,
+                    min(1, self.config.hf_config.num_hidden_layers - 1),
+                    blend_chunk_size=self.config.kvcache_chunk_size)
         return input_ids, positions
 
     def prepare_decode(self, seqs: list[Sequence]):

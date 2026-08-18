@@ -23,7 +23,9 @@ class Scheduler:
         self.kvcache = KVCacheManager(config.num_kvcache_blocks, config.kvcache_block_size,
                                        config.model_uid, config.kvcache_chunk_size,
                                        config.chunk_nbytes, cpu, disk,
-                                       config.kv_storage_codec)
+                                       config.kv_storage_codec,
+                                       config.enable_nonprefix_reuse,
+                                       config.nonprefix_min_chunks)
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
         self.stats = CacheStats()
@@ -55,11 +57,16 @@ class Scheduler:
                 break
             if not seq.block_table:
                 num_remote = {"cpu": 0, "disk": 0}
-                for tier, _, _ in plan.remote:
-                    num_remote[tier.name] += self.chunk_size
+                nonprefix_tokens = 0
+                for hit in plan.remote:
+                    if hit.nonprefix:
+                        nonprefix_tokens += self.chunk_size
+                    else:
+                        num_remote[hit.tier.name] += self.chunk_size
                 self.kvcache.materialize(seq, plan)
                 self.stats.record_admit(seq.num_tokens, len(plan.gpu_blocks) * self.block_size,
-                                        num_remote["cpu"], num_remote["disk"])
+                                        num_remote["cpu"], num_remote["disk"],
+                                        nonprefix_tokens)
             seq.num_scheduled_tokens = min(num_tokens, remaining)
             num_batched_tokens += seq.num_scheduled_tokens
             if seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens:

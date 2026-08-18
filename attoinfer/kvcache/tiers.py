@@ -3,7 +3,9 @@ from collections import OrderedDict
 
 import numpy as np
 
-MAGIC = b"ATTOKV02"
+from attoinfer.kvcache.layout import CacheKey, ChunkMeta
+
+MAGIC = b"ATTOKV03"
 
 
 class CpuTier:
@@ -12,23 +14,40 @@ class CpuTier:
     def __init__(self, capacity_chunks: int):
         self.capacity_chunks = capacity_chunks
         self.slots: OrderedDict[int, int] = OrderedDict()
+        self.metas: dict[int, ChunkMeta] = {}
         self.free = list(reversed(range(capacity_chunks)))
+        self.evicted: list[int] = []
 
     def get(self, prefix_hash: int) -> int | None:
         return self.slots.get(prefix_hash)
 
-    def put(self, prefix_hash: int) -> int:
+    def meta(self, prefix_hash: int) -> ChunkMeta | None:
+        return self.metas.get(prefix_hash)
+
+    def put(self, meta: ChunkMeta, evict: bool = True) -> int:
+        prefix_hash = meta.key.prefix_hash
         if prefix_hash in self.slots:
             return -1
         if not self.free:
-            self.free.append(self.slots.popitem(last=False)[1])
+            if not evict:
+                return -1
+            evicted, slab = self.slots.popitem(last=False)
+            del self.metas[evicted]
+            self.evicted.append(evicted)
+            self.free.append(slab)
         slab = self.free.pop()
         self.slots[prefix_hash] = slab
+        self.metas[prefix_hash] = meta
         return slab
 
     def touch(self, prefix_hashes: list[int]):
         for h in reversed(prefix_hashes):
-            self.slots.move_to_end(h)
+            if h in self.slots:
+                self.slots.move_to_end(h)
+
+    def take_evicted(self) -> list[int]:
+        evicted, self.evicted = self.evicted, []
+        return evicted
 
 
 class DiskTier:
@@ -45,7 +64,20 @@ class DiskTier:
                         + chunk_nbytes.to_bytes(8, "little")
                         + capacity_chunks.to_bytes(8, "little"))
         self.slots: OrderedDict[int, int] = OrderedDict()
+        self.metas: dict[int, ChunkMeta] = {}
         self.free = list(reversed(range(capacity_chunks)))
+        self.evicted: list[int] = []
+        self.model_uid = model_uid
+        self.chunk_size = chunk_size
+        self.codec = codec
+        self.chunk_nbytes = chunk_nbytes
+        self.record_dtype = np.dtype([
+            ("valid", "u1"),
+            ("prefix_hash", "<u8"),
+            ("content_hash", "<u8"),
+            ("position", "<i8"),
+            ("token_ids", "<i8", (chunk_size,)),
+        ])
         self._replay()
 
     def _replay(self):
@@ -54,35 +86,63 @@ class DiskTier:
         with open(self.index_path, "rb") as f:
             blob = f.read()
         if blob[:len(self.header)] != self.header or \
-                len(blob) != len(self.header) + 8 * self.capacity_chunks:
+                len(blob) != len(self.header) + self.record_dtype.itemsize * self.capacity_chunks:
             return
         used = set()
-        for slot, h in enumerate(np.frombuffer(blob, dtype=np.uint64, offset=len(self.header)).tolist()):
-            if h:
-                self.slots[h] = slot
-                used.add(slot)
+        records = np.frombuffer(blob, dtype=self.record_dtype, offset=len(self.header))
+        for slot, record in enumerate(records):
+            if not record["valid"]:
+                continue
+            prefix_hash = int(record["prefix_hash"])
+            content_hash = int(record["content_hash"])
+            position = int(record["position"])
+            tokens = tuple(int(x) for x in record["token_ids"])
+            key = CacheKey(self.model_uid, prefix_hash, content_hash, self.chunk_size)
+            self.slots[prefix_hash] = slot
+            self.metas[prefix_hash] = ChunkMeta(
+                key, (position, position + self.chunk_size), self.codec,
+                self.chunk_nbytes, tokens)
+            used.add(slot)
         self.free = [s for s in reversed(range(self.capacity_chunks)) if s not in used]
 
     def get(self, prefix_hash: int) -> int | None:
         return self.slots.get(prefix_hash)
 
-    def put(self, prefix_hash: int) -> int:
+    def meta(self, prefix_hash: int) -> ChunkMeta | None:
+        return self.metas.get(prefix_hash)
+
+    def put(self, meta: ChunkMeta) -> int:
+        prefix_hash = meta.key.prefix_hash
         if prefix_hash in self.slots:
             return -1
         if not self.free:
-            self.free.append(self.slots.popitem(last=False)[1])
+            evicted, slot = self.slots.popitem(last=False)
+            del self.metas[evicted]
+            self.evicted.append(evicted)
+            self.free.append(slot)
         slot = self.free.pop()
         self.slots[prefix_hash] = slot
+        self.metas[prefix_hash] = meta
         return slot
 
     def touch(self, prefix_hashes: list[int]):
         for h in reversed(prefix_hashes):
-            self.slots.move_to_end(h)
+            if h in self.slots:
+                self.slots.move_to_end(h)
+
+    def take_evicted(self) -> list[int]:
+        evicted, self.evicted = self.evicted, []
+        return evicted
 
     def close(self):
-        table = np.zeros(self.capacity_chunks, dtype=np.uint64)
-        for h, slot in self.slots.items():
-            table[slot] = h
+        table = np.zeros(self.capacity_chunks, dtype=self.record_dtype)
+        for prefix_hash, slot in self.slots.items():
+            meta = self.metas[prefix_hash]
+            table[slot]["valid"] = 1
+            table[slot]["prefix_hash"] = prefix_hash
+            table[slot]["content_hash"] = meta.key.content_hash
+            table[slot]["position"] = meta.positions[0]
+            table[slot]["token_ids"] = meta.token_ids
         with open(self.index_path, "wb") as f:
             f.write(self.header)
             f.write(table.tobytes())

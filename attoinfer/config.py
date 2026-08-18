@@ -54,6 +54,8 @@ class Config:
         # The disk tier reads through a pinned CPU slab, so it cannot stand alone
         assert self.disk_cache_gb == 0.0 or self.cpu_cache_gb > 0.0
         assert 0.0 <= self.recompute_ratio <= 1.0
+        assert self.nonprefix_min_chunks > 0
+        assert not self.enable_nonprefix_reuse or self.cpu_cache_gb > 0.0
 
         assert self.spec_mode in ("none", "eagle", "hier")
         assert self.tree_size <= 64, "a u64 packed mask can only represent 64 nodes per row"
