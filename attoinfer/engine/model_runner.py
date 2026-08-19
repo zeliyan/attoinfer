@@ -8,7 +8,10 @@ from attoinfer.config import Config
 from attoinfer.engine.sequence import Sequence
 from attoinfer.models.qwen3 import Qwen3ForCausalLM
 from attoinfer.layers.sampler import Sampler
+from attoinfer.layers.rotary_embedding import get_rope
 from attoinfer.kvcache.transfer import STAGING_BYTES, TransferEngine
+from attoinfer.offload.offloader import Offloader, set_offload_layers
+from attoinfer.offload.planner import Placement, plan
 from attoinfer.utils.context import set_context, get_context, reset_context
 from attoinfer.utils.loader import load_model
 
@@ -24,14 +27,22 @@ class ModelRunner:
         self.rank = rank
         self.event = event
         self.transfer: TransferEngine | None = None
+        self.offloader: Offloader | None = None
 
         dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank)
         torch.cuda.set_device(rank)
         default_dtype = torch.get_default_dtype()
         torch.set_default_dtype(hf_config.dtype)
         torch.set_default_device("cuda")
+        placement = self.plan_offload()
         self.model = Qwen3ForCausalLM(hf_config)
         load_model(self.model, config.model)
+        if placement.offloaded:
+            self.offloader = Offloader(self.model.model.layers, placement,
+                                       config.weight_offload_buffers)
+            self.enforce_eager = True    # CUDA Graph cannot capture the prefetch stream
+            torch.cuda.empty_cache()
+        self.load_peak = torch.cuda.max_memory_allocated()
         self.sampler = Sampler()
         self.warmup_model()
         self.allocate_kv_cache()
@@ -93,6 +104,38 @@ class ModelRunner:
             self.write_shm(method_name, *args)
         method = getattr(self, method_name, None)
         return method(*args)
+
+    def plan_offload(self) -> Placement:
+        """Decide the placement before the model exists, so offloaded layers are never
+        materialized on the GPU. Layer bytes come from a meta-device probe (exact, zero
+        allocation); the CUDA context is measured; only the activation working set is a
+        configured reserve, because it cannot be observed before the first forward."""
+        config = self.config
+        torch.zeros(1)
+        free, total = torch.cuda.mem_get_info()
+        set_offload_layers([])
+        with torch.device("meta"):
+            probe = Qwen3ForCausalLM(config.hf_config)
+        num_layers = len(probe.model.layers)
+        layer_bytes = sum(p.numel() * p.element_size()
+                          for p in probe.model.layers[0].parameters())
+        other_bytes = sum(p.numel() * p.element_size()
+                          for name, p in probe.named_parameters()
+                          if not name.startswith("model.layers."))
+        if config.hf_config.tie_word_embeddings:
+            other_bytes -= probe.lm_head.weight.numel() * probe.lm_head.weight.element_size()
+        del probe
+        get_rope.cache_clear()    # the probe poisoned the shared rope cache with meta tensors
+
+        budget = config.vram_budget_gb * 2**30 or total * config.gpu_memory_utilization
+        reserve = (config.max_model_len * config.kv_bytes_per_token
+                   + (total - free - torch.cuda.memory_reserved())
+                   + int(config.vram_reserve_gb * 2**30))
+        placement = plan(num_layers, layer_bytes, other_bytes, int(budget), int(reserve),
+                         int(config.weight_offload_gb * 2**30),
+                         config.weight_offload_buffers, config.weight_offload_placement)
+        set_offload_layers(placement.offloaded)
+        return placement
 
     def warmup_model(self):
         torch.cuda.empty_cache()

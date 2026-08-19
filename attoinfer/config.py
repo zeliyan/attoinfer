@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from transformers import AutoConfig
 
 from attoinfer.kvcache.codec import GROUP_SIZE, codec_nbytes
+from attoinfer.offload.planner import POLICIES
 
 
 @dataclass(slots=True)
@@ -34,6 +35,9 @@ class Config:
     # ---- Weight offloading ----
     weight_offload_gb: float = 0.0  # weight bytes offloaded to host, 0 = all resident
     vram_budget_gb: float = 0.0     # 0 = fall back to gpu_memory_utilization; >0 overrides it to emulate edge VRAM
+    vram_reserve_gb: float = 2.0    # activation working set held back from the weight budget; the CUDA context is measured
+    weight_offload_buffers: int = 2
+    weight_offload_placement: str = "prefix_resident"
 
     # ---- Speculative decoding ----
     spec_mode: str = "none"         # none | eagle (two-level) | hier (three-level, with W4A8 intermediate)
@@ -56,6 +60,9 @@ class Config:
         assert 0.0 <= self.recompute_ratio <= 1.0
         assert self.nonprefix_min_chunks > 0
         assert not self.enable_nonprefix_reuse or self.cpu_cache_gb > 0.0
+
+        assert self.weight_offload_buffers >= 2, "prefetch needs at least double buffering"
+        assert self.weight_offload_placement in POLICIES
 
         assert self.spec_mode in ("none", "eagle", "hier")
         assert self.tree_size <= 64, "a u64 packed mask can only represent 64 nodes per row"

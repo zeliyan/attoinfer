@@ -9,6 +9,7 @@ from attoinfer.layers.layernorm import RMSNorm
 from attoinfer.layers.linear import QKVParallelLinear, MergedColumnParallelLinear, RowParallelLinear
 from attoinfer.layers.rotary_embedding import get_rope
 from attoinfer.layers.embed_head import VocabParallelEmbedding, ParallelLMHead
+from attoinfer.offload.offloader import bind_host
 from attoinfer.utils.context import get_context, select_context
 
 
@@ -160,6 +161,8 @@ class Qwen3DecoderLayer(nn.Module):
         layer_id: int,
     ) -> None:
         super().__init__()
+        self.layer_id = layer_id
+        self.offloader = None
         self.self_attn = Qwen3Attention(
             hidden_size=config.hidden_size,
             num_heads=config.num_attention_heads,
@@ -186,6 +189,8 @@ class Qwen3DecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.offloader is not None:
+            self.offloader.step(self.layer_id)
         if residual is None:
             hidden_states, residual = self.input_layernorm(hidden_states), hidden_states
         else:
@@ -206,8 +211,8 @@ class Qwen3Model(nn.Module):
     ) -> None:
         super().__init__()
         self.embed_tokens = VocabParallelEmbedding(config.vocab_size, config.hidden_size)
-        self.layers = nn.ModuleList([Qwen3DecoderLayer(config, i)
-                                     for i in range(config.num_hidden_layers)])
+        self.layers = nn.ModuleList(bind_host(Qwen3DecoderLayer(config, i)
+                                              for i in range(config.num_hidden_layers)))
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     def forward(
