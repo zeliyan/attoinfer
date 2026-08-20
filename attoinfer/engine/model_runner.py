@@ -28,13 +28,14 @@ class ModelRunner:
         self.event = event
         self.transfer: TransferEngine | None = None
         self.offloader: Offloader | None = None
+        self.substitute: torch.nn.Module | None = None
 
         dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank)
         torch.cuda.set_device(rank)
         default_dtype = torch.get_default_dtype()
         torch.set_default_dtype(hf_config.dtype)
         torch.set_default_device("cuda")
-        placement = self.plan_offload()
+        self.placement = placement = self.plan_offload()
         self.model = Qwen3ForCausalLM(hf_config)
         load_model(self.model, config.model)
         if placement.offloaded:
@@ -45,6 +46,9 @@ class ModelRunner:
         self.load_peak = torch.cuda.max_memory_allocated()
         self.sampler = Sampler()
         self.warmup_model()
+        if config.substitute_path and placement.offloaded:
+            from attoinfer.offload.substitute import build_substitute
+            self.substitute = build_substitute(self.model, placement, config.substitute_path)
         self.allocate_kv_cache()
         if not self.enforce_eager:
             self.capture_cudagraph()
@@ -106,10 +110,6 @@ class ModelRunner:
         return method(*args)
 
     def plan_offload(self) -> Placement:
-        """Decide the placement before the model exists, so offloaded layers are never
-        materialized on the GPU. Layer bytes come from a meta-device probe (exact, zero
-        allocation); the CUDA context is measured; only the activation working set is a
-        configured reserve, because it cannot be observed before the first forward."""
         config = self.config
         torch.zeros(1)
         free, total = torch.cuda.mem_get_info()
@@ -124,6 +124,10 @@ class ModelRunner:
                           if not name.startswith("model.layers."))
         if config.hf_config.tie_word_embeddings:
             other_bytes -= probe.lm_head.weight.numel() * probe.lm_head.weight.element_size()
+        substitute_bytes = 0
+        if config.substitute_path:
+            from attoinfer.offload.substitute import substitute_layer_bytes
+            substitute_bytes = substitute_layer_bytes(probe.model.layers[0])
         del probe
         get_rope.cache_clear()    # the probe poisoned the shared rope cache with meta tensors
 
@@ -133,7 +137,8 @@ class ModelRunner:
                    + int(config.vram_reserve_gb * 2**30))
         placement = plan(num_layers, layer_bytes, other_bytes, int(budget), int(reserve),
                          int(config.weight_offload_gb * 2**30),
-                         config.weight_offload_buffers, config.weight_offload_placement)
+                         config.weight_offload_buffers, config.weight_offload_placement,
+                         substitute_bytes)
         set_offload_layers(placement.offloaded)
         return placement
 
@@ -167,12 +172,13 @@ class ModelRunner:
             config.num_kvcache_blocks = int(budget - used - peak + current - staging) // block_bytes
         assert config.num_kvcache_blocks > 0
         self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim)
-        layer_id = 0
-        for module in self.model.modules():
-            if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
-                module.k_cache = self.kv_cache[0, layer_id]
-                module.v_cache = self.kv_cache[1, layer_id]
-                layer_id += 1
+        for model in filter(None, (self.model, self.substitute)):
+            layer_id = 0
+            for module in model.modules():
+                if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
+                    module.k_cache = self.kv_cache[0, layer_id]
+                    module.v_cache = self.kv_cache[1, layer_id]
+                    layer_id += 1
         if config.cpu_cache_chunks:
             rope = self.model.model.layers[0].self_attn.rotary_emb.cos_sin_cache
             self.transfer = TransferEngine(self.kv_cache, config.kvcache_chunk_size,

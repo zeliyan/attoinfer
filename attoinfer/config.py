@@ -40,13 +40,13 @@ class Config:
     weight_offload_placement: str = "prefix_resident"
 
     # ---- Speculative decoding ----
-    spec_mode: str = "none"         # none | eagle (two-level) | hier (three-level, with W4A8 intermediate)
+    spec_mode: str = "none"         # none | eagle (two-level) | hier (three-level)
     eagle_path: str | None = None
     ea_num_iter: int = 6            # EAGLE-3 drafting rounds
     ea_topk_per_iter: int = 10      # top-k expansion per round
     tree_size: int = 60             # pruned draft-tree nodes, must be <= 64 (one node per u64 mask row)
     min_draft_length: int = 8       # minimum length of the sequence draft
-    w4a8_backend: str = "qqq"       # qqq | qoq_group | qoq_chn
+    substitute_path: str | None = None    # quantized intermediate model
 
     def __post_init__(self):
         assert os.path.isdir(self.model)
@@ -66,7 +66,9 @@ class Config:
 
         assert self.spec_mode in ("none", "eagle", "hier")
         assert self.tree_size <= 64, "a u64 packed mask can only represent 64 nodes per row"
-        assert self.w4a8_backend in ("qqq", "qoq_group", "qoq_chn")
+        assert self.substitute_path is None or os.path.isdir(self.substitute_path)
+        assert self.substitute_path is None or self.weight_offload_gb or self.vram_budget_gb, \
+            "the substitute only replaces offloaded layers, so offloading must be active"
         # Edge-device positioning: the speculative path does not support TP
         assert self.spec_mode == "none" or self.tensor_parallel_size == 1
 
