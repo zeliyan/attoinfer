@@ -12,6 +12,7 @@ class Scheduler:
     def __init__(self, config: Config):
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
+        self.max_model_len = config.max_model_len
         self.eos = config.eos
         self.block_size = config.kvcache_block_size
         self.chunk_size = config.kvcache_chunk_size
@@ -80,18 +81,33 @@ class Scheduler:
 
         # decode
         while self.running and len(scheduled_seqs) < self.max_num_seqs:
+            remaining = self.max_num_batched_tokens - num_batched_tokens
+            if remaining == 0:
+                break
             seq = self.running.popleft()
+            if not seq.ignore_eos and self.eos in seq.draft_token_ids:
+                seq.trim_drafts(seq.draft_token_ids.index(self.eos) + 1)
+            max_drafts = min(len(seq.draft_token_ids), remaining - 1,
+                             seq.max_tokens - seq.num_completion_tokens - 1,
+                             self.max_model_len - seq.num_committed_tokens)
+            seq.trim_drafts(max(0, max_drafts))
+            seq.num_scheduled_tokens = 1 + len(seq.draft_token_ids)
             while not self.kvcache.can_append(seq):
                 if self.running:
                     self.preempt(self.running.pop())
+                elif seq.num_scheduled_tokens > 1:
+                    capacity = ((len(seq.block_table) + self.kvcache.pool.num_free)
+                                * self.block_size - seq.num_cached_tokens)
+                    seq.trim_drafts(max(0, capacity - 1))
+                    seq.num_scheduled_tokens = 1 + len(seq.draft_token_ids)
                 else:
                     self.preempt(seq)
                     break
             else:
-                seq.num_scheduled_tokens = 1
                 seq.is_prefill = False
                 self.kvcache.may_append(seq)
                 scheduled_seqs.append(seq)
+                num_batched_tokens += seq.num_scheduled_tokens
         assert scheduled_seqs
         self.running.extendleft(reversed(scheduled_seqs))
         return scheduled_seqs, False
@@ -99,19 +115,32 @@ class Scheduler:
     def preempt(self, seq: Sequence):
         seq.status = SequenceStatus.WAITING
         seq.is_prefill = True
+        seq.num_scheduled_tokens = 0
+        seq.discard_drafts()
         self.kvcache.free(seq)
         self.waiting.appendleft(seq)
         self.stats.record_preempt()
 
     def postprocess(self, seqs: list[Sequence], token_ids: list[int], is_prefill: bool):
         for seq, token_id in zip(seqs, token_ids):
+            draft_finished = not seq.ignore_eos and self.eos in seq.draft_token_ids
+            if not is_prefill:
+                seq.commit_drafts()
             self.kvcache.commit(seq)
             seq.num_cached_tokens += seq.num_scheduled_tokens
             seq.num_scheduled_tokens = 0
             if is_prefill and seq.num_cached_tokens < seq.num_tokens:
                 continue
+            if draft_finished:
+                seq.status = SequenceStatus.FINISHED
+                self.kvcache.free(seq)
+                self.running.remove(seq)
+                continue
             seq.append_token(token_id)
-            if (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens:
+            if ((not seq.ignore_eos and token_id == self.eos)
+                    or seq.num_completion_tokens == seq.max_tokens
+                    or seq.num_committed_tokens > self.max_model_len
+                    or seq.num_committed_tokens > self.kvcache.pool.num_blocks * self.block_size):
                 seq.status = SequenceStatus.FINISHED
                 self.kvcache.free(seq)
                 self.running.remove(seq)

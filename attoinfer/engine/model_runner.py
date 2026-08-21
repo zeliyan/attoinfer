@@ -246,16 +246,52 @@ class ModelRunner:
                     blend_chunk_size=self.config.kvcache_chunk_size)
         return input_ids, positions
 
-    def prepare_decode(self, seqs: list[Sequence]):
+    def prepare_extend(self, seqs: list[Sequence]):
+        if any(seq.num_scheduled_tokens > 1 for seq in seqs):
+            input_ids = []
+            positions = []
+            slot_mapping = []
+            cu_seqlens_q = [0]
+            cu_seqlens_k = [0]
+            max_seqlen_q = 0
+            max_seqlen_k = 0
+            for seq in seqs:
+                assert seq.num_cached_tokens == seq.num_committed_tokens - 1
+                seqlen_q = seq.num_scheduled_tokens
+                assert len(seq.draft_token_ids) == seqlen_q - 1
+                start = seq.num_cached_tokens
+                end = start + seqlen_q
+                input_ids.extend([seq.last_token, *seq.draft_token_ids])
+                positions.extend(range(start, end))
+                slot_mapping.extend(seq.block_table[position // self.block_size]
+                                    * self.block_size + position % self.block_size
+                                    for position in range(start, end))
+                cu_seqlens_q.append(cu_seqlens_q[-1] + seqlen_q)
+                cu_seqlens_k.append(cu_seqlens_k[-1] + end)
+                max_seqlen_q = max(max_seqlen_q, seqlen_q)
+                max_seqlen_k = max(max_seqlen_k, end)
+            input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+            positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+            slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+            cu_seqlens_q = torch.tensor(cu_seqlens_q, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+            cu_seqlens_k = torch.tensor(cu_seqlens_k, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+            block_tables = self.prepare_block_tables(seqs)
+            set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q,
+                        max_seqlen_k, slot_mapping, block_tables=block_tables)
+            return input_ids, positions
+
         input_ids = []
         positions = []
         slot_mapping = []
         context_lens = []
         for seq in seqs:
+            assert seq.num_cached_tokens == seq.num_committed_tokens - 1
             input_ids.append(seq.last_token)
-            positions.append(len(seq) - 1)
-            context_lens.append(len(seq))
-            slot_mapping.append(seq.block_table[-1] * self.block_size + seq.last_block_num_tokens  - 1)
+            position = seq.num_committed_tokens - 1
+            positions.append(position)
+            context_lens.append(seq.num_committed_tokens)
+            slot_mapping.append(seq.block_table[position // self.block_size]
+                                * self.block_size + position % self.block_size)
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
@@ -276,7 +312,7 @@ class ModelRunner:
         else:
             bs = input_ids.size(0)
             context = get_context()
-            graph = self.graphs[next(x for x in self.graph_bs if x >= bs)]
+            graph = self.graphs[next(key for key in self.graph_bs if key[0] >= bs)]
             graph_vars = self.graph_vars
             graph_vars["input_ids"][:bs] = input_ids
             graph_vars["positions"][:bs] = positions
@@ -296,9 +332,9 @@ class ModelRunner:
             self.transfer.before_write()
             if load_ops:
                 self.transfer.load(load_ops)
-        input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
+        input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_extend(seqs)
         temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
-        logits = self.run_model(input_ids, positions, is_prefill)
+        logits = self.run_model(input_ids, positions, get_context().is_prefill)
         token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
         reset_context()
         return token_ids
@@ -315,11 +351,15 @@ class ModelRunner:
         context_lens = torch.zeros(max_bs, dtype=torch.int32)
         block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
         outputs = torch.zeros(max_bs, hf_config.hidden_size)
-        self.graph_bs = [1, 2, 4, 8] + list(range(16, max_bs + 1, 16))
+        graph_sizes = {size for size in [1, 2, 4, 8, *range(16, max_bs + 1, 16)]
+                       if size <= max_bs}
+        graph_sizes.add(max_bs)
+        self.graph_bs = [(size, 1) for size in sorted(graph_sizes)]
         self.graphs = {}
         self.graph_pool = None
 
-        for bs in reversed(self.graph_bs):
+        for key in reversed(self.graph_bs):
+            bs, _ = key
             graph = torch.cuda.CUDAGraph()
             set_context(False, slot_mapping=slot_mapping[:bs], context_lens=context_lens[:bs], block_tables=block_tables[:bs])
             outputs[:bs] = self.model(input_ids[:bs], positions[:bs])    # warmup
@@ -327,7 +367,7 @@ class ModelRunner:
                 outputs[:bs] = self.model(input_ids[:bs], positions[:bs])    # capture
             if self.graph_pool is None:
                 self.graph_pool = graph.pool()
-            self.graphs[bs] = graph
+            self.graphs[key] = graph
             torch.cuda.synchronize()
             reset_context()
 

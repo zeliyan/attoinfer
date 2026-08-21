@@ -107,6 +107,7 @@ class KVCacheManager:
             self._index_block(seq, i)
 
     def free(self, seq: Sequence):
+        self.pool.release_scratch(seq)
         for block_id in reversed(seq.block_table):
             self.pool.release(block_id)
         seq.num_cached_tokens = 0
@@ -115,10 +116,14 @@ class KVCacheManager:
         seq.block_table.clear()
 
     def can_append(self, seq: Sequence) -> bool:
-        return self.pool.num_free >= (len(seq) % self.block_size == 1)
+        end = seq.num_cached_tokens + seq.num_scheduled_tokens
+        required = (end + self.block_size - 1) // self.block_size
+        return self.pool.num_free >= max(0, required - len(seq.block_table))
 
     def may_append(self, seq: Sequence):
-        if len(seq) % self.block_size == 1:
+        end = seq.num_cached_tokens + seq.num_scheduled_tokens
+        required = (end + self.block_size - 1) // self.block_size
+        for _ in range(len(seq.block_table), required):
             seq.block_table.append(self.pool.allocate())
 
     def commit(self, seq: Sequence):

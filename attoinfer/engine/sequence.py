@@ -21,9 +21,12 @@ class Sequence:
         self.token_ids = copy(token_ids)
         self.last_token = token_ids[-1]
         self.num_tokens = len(self.token_ids)
+        self.num_committed_tokens = self.num_tokens
         self.num_prompt_tokens = len(token_ids)
         self.num_cached_tokens = 0
         self.num_scheduled_tokens = 0
+        self.draft_token_ids: list[int] = []
+        self.scratch_slots: list[int] = []
         self.is_prefill = True
         self.block_table = []
         self.chunk_hashes: list[int] = []
@@ -45,7 +48,7 @@ class Sequence:
 
     @property
     def num_completion_tokens(self):
-        return self.num_tokens - self.num_prompt_tokens
+        return self.num_committed_tokens - self.num_prompt_tokens
 
     @property
     def prompt_token_ids(self):
@@ -53,7 +56,7 @@ class Sequence:
 
     @property
     def completion_token_ids(self):
-        return self.token_ids[self.num_prompt_tokens:]
+        return self.token_ids[self.num_prompt_tokens:self.num_committed_tokens]
 
     @property
     def num_blocks(self):
@@ -68,21 +71,55 @@ class Sequence:
         return self.token_ids[i*self.block_size: (i+1)*self.block_size]
 
     def append_token(self, token_id: int):
+        assert not self.draft_token_ids
         self.token_ids.append(token_id)
         self.last_token = token_id
         self.num_tokens += 1
+        self.num_committed_tokens += 1
+
+    def set_draft_tokens(self, token_ids: list[int]):
+        assert not self.draft_token_ids
+        self.draft_token_ids = copy(token_ids)
+        self.token_ids.extend(token_ids)
+        self.num_tokens += len(token_ids)
+
+    def trim_drafts(self, n: int):
+        removed = len(self.draft_token_ids) - n
+        del self.draft_token_ids[n:]
+        if removed:
+            del self.token_ids[-removed:]
+            self.num_tokens -= removed
+
+    def commit_drafts(self, n: int | None = None):
+        n = len(self.draft_token_ids) if n is None else n
+        assert 0 <= n <= len(self.draft_token_ids)
+        rejected = len(self.draft_token_ids) - n
+        if rejected:
+            del self.token_ids[-rejected:]
+            self.num_tokens -= rejected
+        self.draft_token_ids.clear()
+        if n:
+            self.num_committed_tokens += n
+            self.last_token = self.token_ids[self.num_committed_tokens - 1]
+
+    def discard_drafts(self):
+        if self.draft_token_ids:
+            del self.token_ids[-len(self.draft_token_ids):]
+            self.num_tokens -= len(self.draft_token_ids)
+        self.draft_token_ids.clear()
 
     def __getstate__(self):
         last_state = self.last_token if not self.is_prefill else self.token_ids
-        return (self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens,
-                self.num_scheduled_tokens, self.block_table, last_state,
-                self.nonprefix_ranges)
+        return (self.num_tokens, self.num_committed_tokens, self.num_prompt_tokens,
+                self.num_cached_tokens, self.num_scheduled_tokens, self.block_table,
+                last_state, self.draft_token_ids, self.scratch_slots,
+                self.nonprefix_ranges, self.cache_store_limit)
 
     def __setstate__(self, state):
-        (self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens,
-         self.num_scheduled_tokens, self.block_table, last_state,
-         self.nonprefix_ranges) = state
-        self.cache_store_limit = None
+        (self.num_tokens, self.num_committed_tokens, self.num_prompt_tokens,
+         self.num_cached_tokens, self.num_scheduled_tokens, self.block_table,
+         last_state, self.draft_token_ids, self.scratch_slots,
+         self.nonprefix_ranges, self.cache_store_limit) = state
         if isinstance(last_state, list):
             self.token_ids = last_state
             self.last_token = self.token_ids[-1]
