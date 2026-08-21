@@ -48,7 +48,7 @@ class KVCacheManager:
             for meta in tier.metas.values():
                 self.index.insert_content(meta)
 
-    def lookup(self, seq: Sequence) -> MatchPlan | None:
+    def lookup(self, seq: Sequence, extra_blocks: int = 0) -> MatchPlan | None:
         chain = self._chain(seq)
         plan = MatchPlan()
         num_new_blocks = seq.num_blocks
@@ -60,7 +60,7 @@ class KVCacheManager:
             plan.gpu_blocks.append(entry.block_id)
             if self.pool.is_resident(entry.block_id):
                 num_new_blocks -= 1
-        if self.pool.num_free < num_new_blocks:
+        if self.pool.num_free < num_new_blocks + extra_blocks:
             return None
         plan.prefix_tokens = len(plan.gpu_blocks) * self.block_size
         if self.tiers:
@@ -115,13 +115,13 @@ class KVCacheManager:
         seq.cache_store_limit = None
         seq.block_table.clear()
 
-    def can_append(self, seq: Sequence) -> bool:
-        end = seq.num_cached_tokens + seq.num_scheduled_tokens
+    def can_append(self, seq: Sequence, extra: int = 0) -> bool:
+        end = seq.num_cached_tokens + seq.num_scheduled_tokens + extra
         required = (end + self.block_size - 1) // self.block_size
         return self.pool.num_free >= max(0, required - len(seq.block_table))
 
-    def may_append(self, seq: Sequence):
-        end = seq.num_cached_tokens + seq.num_scheduled_tokens
+    def may_append(self, seq: Sequence, extra: int = 0):
+        end = seq.num_cached_tokens + seq.num_scheduled_tokens + extra
         required = (end + self.block_size - 1) // self.block_size
         for _ in range(len(seq.block_table), required):
             seq.block_table.append(self.pool.allocate())

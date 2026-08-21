@@ -44,7 +44,7 @@ class Config:
     eagle_path: str | None = None
     ea_num_iter: int = 6            # EAGLE-3 drafting rounds
     ea_topk_per_iter: int = 10      # top-k expansion per round
-    tree_size: int = 60             # pruned draft-tree nodes, must be <= 64 (one node per u64 mask row)
+    tree_size: int = 60             # pruned draft-tree nodes
     min_draft_length: int = 8       # minimum length of the sequence draft
     substitute_path: str | None = None    # quantized intermediate model
 
@@ -65,7 +65,13 @@ class Config:
         assert self.weight_offload_placement in POLICIES
 
         assert self.spec_mode in ("none", "eagle", "hier")
-        assert self.tree_size <= 64, "a u64 packed mask can only represent 64 nodes per row"
+        assert self.tree_size + 1 <= 64, "the root plus every node must fit one u64 mask row"
+        assert self.spec_mode == "none" or self.eagle_path is not None
+        assert self.eagle_path is None or os.path.isdir(self.eagle_path)
+        assert self.spec_mode != "hier" or self.substitute_path is not None
+        assert self.ea_num_iter >= 1 and self.ea_topk_per_iter >= 1
+        assert self.spec_mode == "none" or self.max_num_batched_tokens >= self.max_model_len
+        assert self.spec_mode == "none" or self.cpu_cache_gb == 0.0
         assert self.substitute_path is None or os.path.isdir(self.substitute_path)
         assert self.substitute_path is None or self.weight_offload_gb or self.vram_budget_gb, \
             "the substitute only replaces offloaded layers, so offloading must be active"
@@ -104,6 +110,15 @@ class Config:
     @property
     def disk_cache_chunks(self) -> int:
         return int(self.disk_cache_gb * 2**30) // self.chunk_nbytes
+
+    @property
+    def spec_width(self) -> int:
+        """Frontier width per drafting round; tree_size buys width at a fixed depth."""
+        return max(1, min(self.tree_size // self.ea_num_iter, self.ea_topk_per_iter))
+
+    @property
+    def spec_num_nodes(self) -> int:
+        return self.spec_width * self.ea_num_iter
 
     @property
     def kv_bytes_per_token(self) -> int:

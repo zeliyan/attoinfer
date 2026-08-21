@@ -30,6 +30,11 @@ class Scheduler:
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
         self.stats = CacheStats()
+        # a speculative step commits up to ea_num_iter + 1 tokens and parks its draft tree in
+        # scratch slots that never join the prefix index
+        self.spec_nodes = config.spec_num_nodes if config.spec_mode != "none" else 0
+        self.spec_extra = config.ea_num_iter if config.spec_mode != "none" else 0
+        self.spec_blocks = -(-self.spec_nodes // self.block_size) if self.spec_nodes else 0
 
     def is_finished(self):
         return not self.waiting and not self.running
@@ -48,7 +53,7 @@ class Scheduler:
             if remaining == 0:
                 break
             if not seq.block_table:
-                plan = self.kvcache.lookup(seq)
+                plan = self.kvcache.lookup(seq, self.spec_blocks)
                 if plan is None:
                     break
                 num_tokens = seq.num_tokens - self.kvcache.plan_tokens(plan)
@@ -65,6 +70,8 @@ class Scheduler:
                     else:
                         num_remote[hit.tier.name] += self.chunk_size
                 self.kvcache.materialize(seq, plan)
+                if self.spec_nodes:
+                    self.kvcache.pool.reserve_scratch(seq, self.spec_nodes)
                 self.stats.record_admit(seq.num_tokens, len(plan.gpu_blocks) * self.block_size,
                                         num_remote["cpu"], num_remote["disk"],
                                         nonprefix_tokens)
@@ -92,7 +99,7 @@ class Scheduler:
                              self.max_model_len - seq.num_committed_tokens)
             seq.trim_drafts(max(0, max_drafts))
             seq.num_scheduled_tokens = 1 + len(seq.draft_token_ids)
-            while not self.kvcache.can_append(seq):
+            while not self.kvcache.can_append(seq, self.spec_extra):
                 if self.running:
                     self.preempt(self.running.pop())
                 elif seq.num_scheduled_tokens > 1:
@@ -105,7 +112,7 @@ class Scheduler:
                     break
             else:
                 seq.is_prefill = False
-                self.kvcache.may_append(seq)
+                self.kvcache.may_append(seq, self.spec_extra)
                 scheduled_seqs.append(seq)
                 num_batched_tokens += seq.num_scheduled_tokens
         assert scheduled_seqs
@@ -121,7 +128,9 @@ class Scheduler:
         self.waiting.appendleft(seq)
         self.stats.record_preempt()
 
-    def postprocess(self, seqs: list[Sequence], token_ids: list[int], is_prefill: bool):
+    def postprocess(self, seqs: list[Sequence], token_ids, is_prefill: bool):
+        if self.spec_nodes:
+            return self.postprocess_spec(seqs, token_ids)
         for seq, token_id in zip(seqs, token_ids):
             draft_finished = not seq.ignore_eos and self.eos in seq.draft_token_ids
             if not is_prefill:
@@ -137,10 +146,37 @@ class Scheduler:
                 self.running.remove(seq)
                 continue
             seq.append_token(token_id)
-            if ((not seq.ignore_eos and token_id == self.eos)
-                    or seq.num_completion_tokens == seq.max_tokens
-                    or seq.num_committed_tokens > self.max_model_len
-                    or seq.num_committed_tokens > self.kvcache.pool.num_blocks * self.block_size):
+            if self.is_finished_after(seq, token_id):
                 seq.status = SequenceStatus.FINISHED
                 self.kvcache.free(seq)
                 self.running.remove(seq)
+
+    def is_finished_after(self, seq: Sequence, token_id: int) -> bool:
+        return ((not seq.ignore_eos and token_id == self.eos)
+                or seq.num_completion_tokens >= seq.max_tokens
+                or seq.num_committed_tokens > self.max_model_len
+                or seq.num_committed_tokens > self.kvcache.pool.num_blocks * self.block_size)
+
+    def postprocess_spec(self, seqs: list[Sequence], token_ids: list[list[int]]):
+        """Commit however many tokens the target authorised this step.
+
+        The invariant `num_cached_tokens == num_committed_tokens - 1` is restored at the end: the
+        newest committed token is the next step's verify root and its KV is written then.
+        """
+        for seq, tokens in zip(seqs, token_ids):
+            finished = False
+            for token_id in tokens:
+                seq.append_token(token_id)
+                if self.is_finished_after(seq, token_id):
+                    finished = True
+                    break
+            end = seq.num_committed_tokens - 1
+            seq.num_scheduled_tokens = end - seq.num_cached_tokens
+            self.kvcache.commit(seq)
+            seq.num_cached_tokens = end
+            seq.num_scheduled_tokens = 0
+            if finished:
+                seq.status = SequenceStatus.FINISHED
+                self.kvcache.free(seq)
+                if seq in self.running:
+                    self.running.remove(seq)

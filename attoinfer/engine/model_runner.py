@@ -29,6 +29,8 @@ class ModelRunner:
         self.transfer: TransferEngine | None = None
         self.offloader: Offloader | None = None
         self.substitute: torch.nn.Module | None = None
+        self.drafter = None
+        self.spec = None
 
         dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank)
         torch.cuda.set_device(rank)
@@ -49,6 +51,7 @@ class ModelRunner:
         if config.substitute_path and placement.offloaded:
             from attoinfer.offload.substitute import build_substitute
             self.substitute = build_substitute(self.model, placement, config.substitute_path)
+        self.setup_spec()
         self.allocate_kv_cache()
         if not self.enforce_eager:
             self.capture_cudagraph()
@@ -131,10 +134,14 @@ class ModelRunner:
         del probe
         get_rope.cache_clear()    # the probe poisoned the shared rope cache with meta tensors
 
+        spec_bytes = 0
+        if config.spec_mode != "none":
+            from attoinfer.spec.eagle import head_bytes
+            spec_bytes = head_bytes(config.eagle_path, config.hf_config.dtype.itemsize)
         budget = config.vram_budget_gb * 2**30 or total * config.gpu_memory_utilization
         reserve = (config.max_model_len * config.kv_bytes_per_token
                    + (total - free - torch.cuda.memory_reserved())
-                   + int(config.vram_reserve_gb * 2**30))
+                   + int(config.vram_reserve_gb * 2**30) + spec_bytes)
         placement = plan(num_layers, layer_bytes, other_bytes, int(budget), int(reserve),
                          int(config.weight_offload_gb * 2**30),
                          config.weight_offload_buffers, config.weight_offload_placement,
@@ -154,6 +161,19 @@ class ModelRunner:
         self.run(seqs, True)
         torch.cuda.empty_cache()
 
+    def setup_spec(self):
+        """Build the EAGLE-3 drafter. Its KV cache is allocated with the target's, sharing the
+        same paging so a sequence's block table indexes both."""
+        config = self.config
+        if config.spec_mode == "none":
+            return
+        from attoinfer.spec.eagle import Eagle3Drafter, load_eagle_head
+        from attoinfer.models.qwen3 import aux_layer_ids
+        self.model.model.aux_layers = aux_layer_ids(config.hf_config.num_hidden_layers)
+        self.eagle_head = load_eagle_head(config.eagle_path, self.model.model.embed_tokens)
+        self.drafter = Eagle3Drafter(self.eagle_head, config)
+        self.enforce_eager = True    # the tree paths run at q_len > 1, outside any captured graph
+
     def allocate_kv_cache(self):
         config = self.config
         hf_config = config.hf_config
@@ -164,6 +184,10 @@ class ModelRunner:
         num_kv_heads = hf_config.num_key_value_heads // self.world_size
         head_dim = getattr(hf_config, "head_dim", hf_config.hidden_size // hf_config.num_attention_heads)
         block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * hf_config.dtype.itemsize
+        draft_attn = self.eagle_head.midlayer.self_attn if self.drafter is not None else None
+        if draft_attn is not None:
+            block_bytes += (2 * self.block_size * draft_attn.num_kv_heads
+                            * draft_attn.head_dim * hf_config.dtype.itemsize)
         budget = total * config.gpu_memory_utilization
         if config.vram_budget_gb:
             budget = min(budget, config.vram_budget_gb * 2**30)
@@ -179,6 +203,13 @@ class ModelRunner:
                     module.k_cache = self.kv_cache[0, layer_id]
                     module.v_cache = self.kv_cache[1, layer_id]
                     layer_id += 1
+        if draft_attn is not None:
+            self.eagle_kv_cache = torch.empty(2, config.num_kvcache_blocks, self.block_size,
+                                              draft_attn.num_kv_heads, draft_attn.head_dim)
+            draft_attn.attn.k_cache = self.eagle_kv_cache[0]
+            draft_attn.attn.v_cache = self.eagle_kv_cache[1]
+            from attoinfer.spec.pipeline import SpecPipeline
+            self.spec = SpecPipeline(self, self.eagle_head, self.drafter, self.eagle_kv_cache)
         if config.cpu_cache_chunks:
             rope = self.model.model.layers[0].self_attn.rotary_emb.cos_sin_cache
             self.transfer = TransferEngine(self.kv_cache, config.kvcache_chunk_size,
@@ -332,6 +363,10 @@ class ModelRunner:
             self.transfer.before_write()
             if load_ops:
                 self.transfer.load(load_ops)
+        if self.spec is not None:
+            token_ids = self.spec.step(seqs, is_prefill)
+            reset_context()
+            return token_ids
         input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_extend(seqs)
         temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
         logits = self.run_model(input_ids, positions, get_context().is_prefill)

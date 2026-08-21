@@ -4,6 +4,7 @@ import triton
 import triton.language as tl
 
 from flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
+from attoinfer.layers.tree_attention import tree_attention
 from attoinfer.utils.context import get_context
 
 
@@ -61,7 +62,11 @@ class Attention(nn.Module):
         k_cache, v_cache = self.k_cache, self.v_cache
         if k_cache.numel() and v_cache.numel():
             store_kvcache(k, v, k_cache, v_cache, context.slot_mapping)
-        if context.is_prefill:
+        if context.tree_mask is not None:
+            o = tree_attention(q, k_cache, v_cache, context.block_tables,
+                               context.context_lens, context.tree_slots,
+                               context.tree_mask, self.scale)
+        elif context.is_prefill:
             if context.block_tables is not None:    # prefix cache
                 k, v = k_cache, v_cache
             o = flash_attn_varlen_func(q, k, v,

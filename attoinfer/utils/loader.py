@@ -9,6 +9,18 @@ def default_weight_loader(param: nn.Parameter, loaded_weight: torch.Tensor):
     param.data.copy_(loaded_weight)
 
 
+def read_state_dict(path: str) -> dict[str, torch.Tensor]:
+    files = sorted(glob(os.path.join(path, "*.safetensors")))
+    if files:
+        state = {}
+        for file in files:
+            with safe_open(file, "pt", "cpu") as f:
+                state.update({key: f.get_tensor(key) for key in f.keys()})
+        return state
+    file, = glob(os.path.join(path, "*.bin"))
+    return torch.load(file, map_location="cpu", weights_only=True)
+
+
 def load_model(model: nn.Module, path: str):
     packed_modules_mapping = getattr(model, "packed_modules_mapping", {})
     for file in glob(os.path.join(path, "*.safetensors")):

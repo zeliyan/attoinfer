@@ -27,6 +27,7 @@ class Sequence:
         self.num_scheduled_tokens = 0
         self.draft_token_ids: list[int] = []
         self.scratch_slots: list[int] = []
+        self.draft_tree = None 
         self.is_prefill = True
         self.block_table = []
         self.chunk_hashes: list[int] = []

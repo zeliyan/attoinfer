@@ -53,8 +53,10 @@ class LLMEngine:
     def step(self):
         seqs, is_prefill = self.scheduler.schedule()
         scheduled_tokens = sum(seq.num_scheduled_tokens for seq in seqs)
-        num_tokens = scheduled_tokens if is_prefill else -scheduled_tokens
         token_ids = self.model_runner.call("run", seqs, is_prefill, self.scheduler.kvcache.take_load_ops())
+        if not is_prefill and token_ids and isinstance(token_ids[0], list):
+            scheduled_tokens = sum(map(len, token_ids))    # speculation commits several per step
+        num_tokens = scheduled_tokens if is_prefill else -scheduled_tokens
         self.scheduler.postprocess(seqs, token_ids, is_prefill)
         offload_ops = self.scheduler.kvcache.take_offload_ops()
         if offload_ops:

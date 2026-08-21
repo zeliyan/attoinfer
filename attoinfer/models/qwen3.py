@@ -203,6 +203,10 @@ class Qwen3DecoderLayer(nn.Module):
         return hidden_states, residual, selected
 
 
+def aux_layer_ids(num_layers: int) -> tuple[int, int, int]:
+    return 2, num_layers // 2, num_layers - 3
+
+
 class Qwen3Model(nn.Module):
 
     def __init__(
@@ -214,6 +218,8 @@ class Qwen3Model(nn.Module):
         self.layers = nn.ModuleList(bind_host(Qwen3DecoderLayer(config, i)
                                               for i in range(config.num_hidden_layers)))
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.aux_layers: tuple[int, ...] = ()
+        self.aux_hidden_states: torch.Tensor | None = None
 
     def forward(
         self,
@@ -222,10 +228,14 @@ class Qwen3Model(nn.Module):
     ) -> torch.Tensor:
         hidden_states = self.embed_tokens(input_ids)
         residual = None
-        for layer in self.layers:
+        aux = []
+        for i, layer in enumerate(self.layers):
+            if i in self.aux_layers:
+                aux.append(hidden_states if residual is None else hidden_states + residual)
             hidden_states, residual, selected = layer(positions, hidden_states, residual)
             if selected is not None:
                 positions = positions[selected]
+        self.aux_hidden_states = torch.cat(aux, dim=-1) if aux else None
         hidden_states, _ = self.norm(hidden_states, residual)
         return hidden_states
 
