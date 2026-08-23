@@ -5,7 +5,7 @@ import numpy as np
 
 from attoinfer.kvcache.layout import CacheKey, ChunkMeta
 
-MAGIC = b"ATTOKV03"
+MAGIC = b"ATTOKV05"
 
 
 class CpuTier:
@@ -54,14 +54,17 @@ class DiskTier:
     name = "disk"
 
     def __init__(self, path: str, capacity_chunks: int, model_uid: str, chunk_size: int,
-                 codec: str = "none", chunk_nbytes: int = 0):
+                 codec: str = "none", chunk_nbytes: int = 0,
+                 eagle_uid: str = "", eagle_chunk_nbytes: int = 0):
         os.makedirs(path, exist_ok=True)
         self.capacity_chunks = capacity_chunks
         self.index_path = os.path.join(path, "index.bin")
         self.header = (MAGIC + model_uid.encode().ljust(16, b"\0")
+                        + eagle_uid.encode().ljust(16, b"\0")
                         + chunk_size.to_bytes(8, "little")
                         + codec.encode().ljust(8, b"\0")
                         + chunk_nbytes.to_bytes(8, "little")
+                        + eagle_chunk_nbytes.to_bytes(8, "little")
                         + capacity_chunks.to_bytes(8, "little"))
         self.slots: OrderedDict[int, int] = OrderedDict()
         self.metas: dict[int, ChunkMeta] = {}
@@ -76,6 +79,7 @@ class DiskTier:
             ("prefix_hash", "<u8"),
             ("content_hash", "<u8"),
             ("position", "<i8"),
+            ("lookahead", "<i8"),
             ("token_ids", "<i8", (chunk_size,)),
         ])
         self._replay()
@@ -101,7 +105,7 @@ class DiskTier:
             self.slots[prefix_hash] = slot
             self.metas[prefix_hash] = ChunkMeta(
                 key, (position, position + self.chunk_size), self.codec,
-                self.chunk_nbytes, tokens)
+                self.chunk_nbytes, tokens, int(record["lookahead"]))
             used.add(slot)
         self.free = [s for s in reversed(range(self.capacity_chunks)) if s not in used]
 
@@ -142,6 +146,7 @@ class DiskTier:
             table[slot]["prefix_hash"] = prefix_hash
             table[slot]["content_hash"] = meta.key.content_hash
             table[slot]["position"] = meta.positions[0]
+            table[slot]["lookahead"] = meta.lookahead
             table[slot]["token_ids"] = meta.token_ids
         with open(self.index_path, "wb") as f:
             f.write(self.header)

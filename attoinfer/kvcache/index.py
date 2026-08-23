@@ -8,6 +8,7 @@ class Entry:
     key: CacheKey
     block_id: int
     token_ids: list[int]
+    lookahead: int = -1
 
 
 class CacheIndex:
@@ -22,9 +23,10 @@ class CacheIndex:
         entry = self.prefix_index.get(prefix_hash)
         return entry if entry is not None and entry.token_ids == token_ids else None
 
-    def insert(self, key: CacheKey, block_id: int, token_ids: list[int]):
+    def insert(self, key: CacheKey, block_id: int, token_ids: list[int],
+               lookahead: int = -1):
         self.evict(block_id)
-        self.prefix_index[key.prefix_hash] = Entry(key, block_id, token_ids)
+        self.prefix_index[key.prefix_hash] = Entry(key, block_id, token_ids, lookahead)
         self.block_prefix[block_id] = key.prefix_hash
 
     def match_content(self, content_hash: int, token_ids: list[int]) -> list[ChunkMeta]:

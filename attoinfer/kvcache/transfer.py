@@ -13,18 +13,18 @@ class TransferEngine:
 
     def __init__(self, kv_cache: torch.Tensor, chunk_size: int, num_slabs: int,
                   disk_path: str | None, rank: int, codec: str = "none",
-                  rope: torch.Tensor | None = None):
+                  rope: torch.Tensor | None = None, shared_pool=None, name: str = "",
+                  staging_chunks: int = 0):
         self.kv_cache = kv_cache
         self.codec = create_codec(codec, kv_cache, chunk_size)
         self.chunk_nbytes = self.codec.chunk_nbytes
         self.raw_chunk_nbytes = self.codec.raw_chunk_nbytes
         self.rope = rope
-        self.staging_chunks = max(1, STAGING_BYTES // self.chunk_nbytes)
+        self.staging_chunks = staging_chunks or max(1, STAGING_BYTES // self.chunk_nbytes)
         self.slabs_per_buf = max(1, POOL_BYTES // self.chunk_nbytes)
 
-        self.pool = [self.codec.allocate(min(self.slabs_per_buf, num_slabs - i), "cpu")
-                      for i in range(0, num_slabs, self.slabs_per_buf)]
-        self.pool_bytes = [buf.view(torch.uint8).reshape(-1).numpy() for buf in self.pool]
+        self.pool, self.pool_np, self.shared_offset, self.slab_stride = \
+            self._make_pool(num_slabs, shared_pool)
 
         self.load_stage = self.codec.allocate(self.staging_chunks, kv_cache.device)
         self.offload_stage = self.codec.allocate(self.staging_chunks, kv_cache.device)
@@ -43,9 +43,32 @@ class TransferEngine:
         self.slab_futures = {}
         if disk_path:
             os.makedirs(disk_path, exist_ok=True)
-            self.fd = os.open(os.path.join(disk_path, f"shard{rank}.bin"),
+            self.fd = os.open(os.path.join(disk_path, f"shard{rank}{name}.bin"),
                               os.O_RDWR | os.O_CREAT, 0o644)
             self.io = ThreadPoolExecutor(8, thread_name_prefix="kvdisk")
+
+    def _make_pool(self, num_slabs: int, shared_pool):
+        if shared_pool is None:
+            buffers = [self.codec.allocate(min(self.slabs_per_buf, num_slabs - i), "cpu")
+                       for i in range(0, num_slabs, self.slabs_per_buf)]
+            return ([ [buf[i] for i in range(buf.size(0))] for buf in buffers],
+                    [buf.view(torch.uint8).reshape(-1).numpy() for buf in buffers],
+                    0, self.chunk_nbytes)
+        buffers, offset, slab_nbytes = shared_pool
+        self.slabs_per_buf = buffers[0].numel() // slab_nbytes
+        pool = []
+        for buf in buffers:
+            count = buf.numel() // slab_nbytes
+            pool.append([self._typed_view(buf[offset + i * slab_nbytes:
+                                              offset + i * slab_nbytes + self.chunk_nbytes])
+                         for i in range(count)])
+        return pool, [buf.numpy() for buf in buffers], offset, slab_nbytes
+
+    def _typed_view(self, raw: torch.Tensor) -> torch.Tensor:
+        codec = self.codec
+        if hasattr(codec, "chunk_shape"):
+            return raw.view(codec.dtype).view(codec.chunk_shape)
+        return raw
 
     def before_write(self):
         torch.cuda.current_stream().wait_event(self.gather_event)
@@ -133,8 +156,9 @@ class TransferEngine:
         return self.pool[slab // self.slabs_per_buf][slab % self.slabs_per_buf]
 
     def _slab_bytes(self, slab: int):
-        offset = (slab % self.slabs_per_buf) * self.chunk_nbytes
-        return self.pool_bytes[slab // self.slabs_per_buf][offset:offset + self.chunk_nbytes]
+        index = slab % self.slabs_per_buf
+        base = self.shared_offset + index * self.slab_stride
+        return self.pool_np[slab // self.slabs_per_buf][base:base + self.chunk_nbytes]
 
     def _read_stage(self, disk_slot: int, stage: int):
         data = self.disk_stage[stage].view(torch.uint8).reshape(-1).numpy()
@@ -146,3 +170,35 @@ class TransferEngine:
             previous.result()
         event.synchronize()
         os.pwrite(self.fd, self._slab_bytes(slab), disk_slot * self.chunk_nbytes)
+
+
+class SharedPool:
+
+    def __init__(self, num_slabs: int, slab_nbytes: int):
+        per_buf = max(1, POOL_BYTES // slab_nbytes)
+        self.slab_nbytes = slab_nbytes
+        self.buffers = [torch.empty(min(per_buf, num_slabs - i) * slab_nbytes,
+                                    dtype=torch.uint8, device="cpu", pin_memory=True)
+                        for i in range(0, num_slabs, per_buf)]
+
+
+class KVTransferBundle:
+
+    def __init__(self, engines: list[TransferEngine]):
+        self.engines = engines
+
+    def before_write(self):
+        for engine in self.engines:
+            engine.before_write()
+
+    def load(self, ops):
+        for engine in self.engines:
+            engine.load(ops)
+
+    def offload(self, ops):
+        for engine in self.engines:
+            engine.offload(ops)
+
+    def close(self):
+        for engine in self.engines:
+            engine.close()

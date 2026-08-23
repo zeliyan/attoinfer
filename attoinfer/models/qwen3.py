@@ -100,6 +100,8 @@ class Qwen3Attention(nn.Module):
             required = ~context.blend_mask
             boundaries = context.cu_seqlens_q
             required[boundaries[1:] - 1] = True
+            if context.forced_mask is not None: 
+                required |= context.forced_mask
             selected_mask = required.clone()
             for left, right in zip(boundaries[:-1].tolist(), boundaries[1:].tolist()):
                 hit_mask = context.blend_mask[left:right]

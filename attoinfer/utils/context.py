@@ -16,6 +16,8 @@ class Context:
     recompute_ratio: float = 0.0
     blend_layer: int = 1
     sample_indices: torch.Tensor | None = None
+    source_rows: torch.Tensor | None = None
+    forced_mask: torch.Tensor | None = None
     blend_chunk_size: int = 64
     tree_slots: torch.Tensor | None = None
     tree_mask: torch.Tensor | None = None
@@ -29,7 +31,7 @@ def set_context(is_prefill, cu_seqlens_q=None, cu_seqlens_k=None, max_seqlen_q=0
                 max_seqlen_k=0, slot_mapping=None, context_lens=None,
                 block_tables=None, blend_mask=None, recompute_ratio=0.0,
                 blend_layer=1, sample_indices=None, blend_chunk_size=64,
-                tree_slots=None, tree_mask=None):
+                tree_slots=None, tree_mask=None, forced_mask=None):
     global _CONTEXT
     _CONTEXT = Context(is_prefill, cu_seqlens_q, cu_seqlens_k, max_seqlen_q,
                        max_seqlen_k, slot_mapping, context_lens, block_tables,
@@ -37,6 +39,7 @@ def set_context(is_prefill, cu_seqlens_q=None, cu_seqlens_k=None, max_seqlen_q=0
     _CONTEXT.blend_chunk_size = blend_chunk_size
     _CONTEXT.tree_slots = tree_slots
     _CONTEXT.tree_mask = tree_mask
+    _CONTEXT.forced_mask = forced_mask
 
 
 def select_context(selected: torch.Tensor, positions: torch.Tensor):
@@ -81,6 +84,7 @@ def select_context(selected: torch.Tensor, positions: torch.Tensor):
     context.block_tables = torch.stack(rows)
     context.blend_mask = None
     context.sample_indices = torch.tensor(sample_indices, dtype=torch.int64, device=device)
+    context.source_rows = selected
 
 def reset_context():
     global _CONTEXT

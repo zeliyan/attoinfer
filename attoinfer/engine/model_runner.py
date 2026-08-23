@@ -191,8 +191,12 @@ class ModelRunner:
         budget = total * config.gpu_memory_utilization
         if config.vram_budget_gb:
             budget = min(budget, config.vram_budget_gb * 2**30)
-        staging = 2 * STAGING_BYTES if config.cpu_cache_chunks else 0
-        if config.num_kvcache_blocks <= 0:    # >0 pins the pool, so A/B runs stay comparable
+        staging = 0
+        if config.cpu_cache_chunks:
+            staging = 2 * (STAGING_BYTES
+                           + max(1, STAGING_BYTES // config.chunk_nbytes)
+                           * (config.bundle_nbytes - config.chunk_nbytes))
+        if config.num_kvcache_blocks <= 0:
             config.num_kvcache_blocks = int(budget - used - peak + current - staging) // block_bytes
         assert config.num_kvcache_blocks > 0
         self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim)
@@ -211,11 +215,34 @@ class ModelRunner:
             from attoinfer.spec.pipeline import SpecPipeline
             self.spec = SpecPipeline(self, self.eagle_head, self.drafter, self.eagle_kv_cache)
         if config.cpu_cache_chunks:
+            from attoinfer.kvcache.codec import codec_nbytes
+            from attoinfer.kvcache.transfer import KVTransferBundle, SharedPool
             rope = self.model.model.layers[0].self_attn.rotary_emb.cos_sin_cache
-            self.transfer = TransferEngine(self.kv_cache, config.kvcache_chunk_size,
-                                            config.cpu_cache_chunks, config.disk_cache_path
-                                            if config.disk_cache_chunks else None, self.rank,
-                                            config.kv_storage_codec, rope)
+            disk_path = config.disk_cache_path if config.disk_cache_chunks else None
+            if draft_attn is None:
+                self.transfer = TransferEngine(self.kv_cache, config.kvcache_chunk_size,
+                                               config.cpu_cache_chunks, disk_path, self.rank,
+                                               config.kv_storage_codec, rope)
+            else:
+                target_nbytes = codec_nbytes(config.kv_storage_codec, hf_config.num_hidden_layers,
+                                             config.kvcache_chunk_size, num_kv_heads, head_dim,
+                                             hf_config.dtype.itemsize)
+                eagle_nbytes = codec_nbytes("none", 1, config.kvcache_chunk_size,
+                                            draft_attn.num_kv_heads, draft_attn.head_dim,
+                                            hf_config.dtype.itemsize)
+                shared = SharedPool(config.cpu_cache_chunks, target_nbytes + eagle_nbytes)
+                eagle_rope = self.eagle_head.midlayer.self_attn.rotary_emb.cos_sin_cache
+                target = TransferEngine(self.kv_cache, config.kvcache_chunk_size,
+                                        config.cpu_cache_chunks, disk_path, self.rank,
+                                        config.kv_storage_codec, rope,
+                                        (shared.buffers, 0, target_nbytes + eagle_nbytes))
+                eagle = TransferEngine(self.eagle_kv_cache.unsqueeze(1),
+                                       config.kvcache_chunk_size, config.cpu_cache_chunks,
+                                       disk_path, self.rank, "none", eagle_rope,
+                                       (shared.buffers, target_nbytes,
+                                        target_nbytes + eagle_nbytes), ".eagle",
+                                       target.staging_chunks)
+                self.transfer = KVTransferBundle([target, eagle])
 
     def prepare_block_tables(self, seqs: list[Sequence]):
         max_len = max(len(seq.block_table) for seq in seqs)
@@ -233,6 +260,7 @@ class ModelRunner:
         slot_mapping = []
         block_tables = None
         blend_mask = []
+        forced_mask = []
         for seq in seqs:
             start = seq.num_cached_tokens
             seqlen_q = seq.num_scheduled_tokens
@@ -243,6 +271,8 @@ class ModelRunner:
             for position in range(start, end):
                 blend_mask.append(any(left <= position < right
                                       for left, right in seq.nonprefix_ranges))
+                forced_mask.append(any(left <= position < right
+                                       for left, right in seq.eagle_ranges))
             cu_seqlens_q.append(cu_seqlens_q[-1] + seqlen_q)
             cu_seqlens_k.append(cu_seqlens_k[-1] + seqlen_k)
             max_seqlen_q = max(seqlen_q, max_seqlen_q)
@@ -270,11 +300,15 @@ class ModelRunner:
         blend_mask = torch.tensor(blend_mask, dtype=torch.bool, pin_memory=True).cuda(non_blocking=True)
         if not blend_mask.any():
             blend_mask = None
+        forced = None
+        if any(forced_mask):
+            forced = torch.tensor(forced_mask, dtype=torch.bool,
+                                  pin_memory=True).cuda(non_blocking=True)
         set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
                     slot_mapping, None, block_tables, blend_mask,
                     self.config.recompute_ratio,
                     min(1, self.config.hf_config.num_hidden_layers - 1),
-                    blend_chunk_size=self.config.kvcache_chunk_size)
+                    blend_chunk_size=self.config.kvcache_chunk_size, forced_mask=forced)
         return input_ids, positions
 
     def prepare_extend(self, seqs: list[Sequence]):

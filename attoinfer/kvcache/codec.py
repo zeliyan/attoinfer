@@ -71,6 +71,8 @@ class QuantizedCodec:
         self.chunk_nbytes = codec_nbytes(
             self.name, self.num_layers, self.chunk_size, self.num_kv_heads,
             self.head_dim, self.element_size)
+        self.dtype = torch.uint8
+        self.chunk_shape = torch.Size((self.chunk_nbytes,))
 
     def allocate(self, num_chunks: int, device) -> torch.Tensor:
         return torch.empty((num_chunks, self.chunk_nbytes), dtype=torch.uint8, device=device,

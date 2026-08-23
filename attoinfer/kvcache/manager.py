@@ -21,6 +21,7 @@ class MatchPlan:
     remote: list[RemoteHit] = field(default_factory=list)
     recompute: list[tuple[int, int]] = field(default_factory=list)
     prefix_tokens: int = 0
+    eagle_cut: int | None = None
 
 
 class KVCacheManager:
@@ -28,7 +29,7 @@ class KVCacheManager:
     def __init__(self, num_blocks: int, block_size: int, model_uid: str = "",
                  chunk_size: int = 64, chunk_nbytes: int = 0, cpu_tier=None,
                  disk_tier=None, codec: str = "none", enable_nonprefix_reuse: bool = False,
-                 nonprefix_min_chunks: int = 2):
+                 nonprefix_min_chunks: int = 2, spec_mode: str = "none"):
         self.block_size = block_size
         self.chunk_size = chunk_size
         self.chunk_nbytes = chunk_nbytes
@@ -37,6 +38,7 @@ class KVCacheManager:
         self.codec = codec
         self.enable_nonprefix_reuse = enable_nonprefix_reuse
         self.nonprefix_min_chunks = nonprefix_min_chunks
+        self.spec = spec_mode != "none"
         self.index = CacheIndex()
         self.pool = BlockPool(num_blocks, self.index.evict)
         self.cpu = cpu_tier
@@ -51,20 +53,25 @@ class KVCacheManager:
     def lookup(self, seq: Sequence, extra_blocks: int = 0) -> MatchPlan | None:
         chain = self._chain(seq)
         plan = MatchPlan()
-        num_new_blocks = seq.num_blocks
         for i in range(seq.num_blocks - 1):
             token_ids = seq.block(i)
             entry = self.index.match_prefix(chain[(i + 1) * self.chunks_per_block - 1], token_ids)
             if entry is None:
                 break
             plan.gpu_blocks.append(entry.block_id)
-            if self.pool.is_resident(entry.block_id):
-                num_new_blocks -= 1
+            self._check_lookahead(plan, seq, entry.lookahead,
+                                  i * self.block_size, self.block_size)
+        plan.prefix_tokens = len(plan.gpu_blocks) * self.block_size
+        exact_end = len(plan.gpu_blocks) * self.chunks_per_block
+        if self.tiers:
+            exact_end = self._match_prefix_tiers(seq, plan, chain)
+        if plan.eagle_cut is not None:
+            self._truncate(plan, plan.eagle_cut)
+        num_new_blocks = seq.num_blocks - sum(self.pool.is_resident(b) for b in plan.gpu_blocks)
         if self.pool.num_free < num_new_blocks + extra_blocks:
             return None
-        plan.prefix_tokens = len(plan.gpu_blocks) * self.block_size
-        if self.tiers:
-            self._match_tiers(seq, plan, chain)
+        if self.enable_nonprefix_reuse:
+            self._match_content(seq, plan, chain, exact_end)
         return plan
 
     def plan_tokens(self, plan: MatchPlan) -> int:
@@ -111,8 +118,7 @@ class KVCacheManager:
         for block_id in reversed(seq.block_table):
             self.pool.release(block_id)
         seq.num_cached_tokens = 0
-        seq.nonprefix_ranges.clear()
-        seq.cache_store_limit = None
+        seq.reset_cache_state()
         seq.block_table.clear()
 
     def can_append(self, seq: Sequence, extra: int = 0) -> bool:
@@ -137,10 +143,12 @@ class KVCacheManager:
             return
         for j in range(seq.num_cached_tokens // self.chunk_size, end_tokens // self.chunk_size):
             start = j * self.chunk_size
-            tokens = tuple(seq.token_ids[start:start + self.chunk_size])
+            stop = start + self.chunk_size
+            tokens = tuple(seq.token_ids[start:stop])
+            lookahead = seq.token_ids[stop] if stop < len(seq.token_ids) else -1
             key = CacheKey(self.model_uid, chain[j], hash_tokens(tokens), self.chunk_size)
-            meta = ChunkMeta(key, (start, start + self.chunk_size), self.codec,
-                             self.chunk_nbytes, tokens)
+            meta = ChunkMeta(key, (start, stop), self.codec,
+                             self.chunk_nbytes, tokens, lookahead)
             self.index.insert_content(meta)
             slab = self._put(self.cpu, meta)
             new_cpu = slab >= 0
@@ -163,7 +171,19 @@ class KVCacheManager:
         if self.disk is not None:
             self.disk.close()
 
-    def _match_tiers(self, seq: Sequence, plan: MatchPlan, chain: list[int]):
+    def _check_lookahead(self, plan: MatchPlan, seq: Sequence, lookahead: int,
+                         start: int, size: int):
+        if plan.eagle_cut is None and self.spec and lookahead != seq.token_ids[start + size]:
+            plan.eagle_cut = start
+
+    def _truncate(self, plan: MatchPlan, tokens: int):
+        blocks = min(len(plan.gpu_blocks), tokens // self.block_size)
+        del plan.gpu_blocks[blocks:]
+        chunks = (tokens - blocks * self.block_size) // self.chunk_size
+        del plan.remote[chunks:]
+        plan.prefix_tokens = blocks * self.block_size + chunks * self.chunk_size
+
+    def _match_prefix_tiers(self, seq: Sequence, plan: MatchPlan, chain: list[int]) -> int:
         first_chunk = len(plan.gpu_blocks) * self.chunks_per_block
         last_chunk = (seq.num_tokens - 1) // self.chunk_size
         chunk = first_chunk
@@ -174,23 +194,36 @@ class KVCacheManager:
             tier, storage_id, meta = found
             destination = chunk * self.chunk_size
             plan.remote.append(RemoteHit(tier, meta, storage_id, destination))
+            self._check_lookahead(plan, seq, meta.lookahead, destination, self.chunk_size)
             chunk += 1
-        plan.prefix_tokens = chunk * self.chunk_size
-        if not self.enable_nonprefix_reuse:
-            return
+        plan.prefix_tokens += (chunk - first_chunk) * self.chunk_size
+        return chunk
+
+    def _match_content(self, seq: Sequence, plan: MatchPlan, chain: list[int],
+                       start_chunk: int):
+        seq.eagle_ranges.clear()
+        last_chunk = (seq.num_tokens - 1) // self.chunk_size
         content_hits = []
-        for j in range(chunk, last_chunk):
+        for j in range(start_chunk, last_chunk):
             start = j * self.chunk_size
-            tokens = seq.token_ids[start:start + self.chunk_size]
-            content_hash = hash_tokens(tokens)
-            for meta in list(self.index.match_content(content_hash, tokens)):
+            end = start + self.chunk_size
+            tokens = seq.token_ids[start:end]
+            candidates = []
+            for meta in list(self.index.match_content(hash_tokens(tokens), tokens)):
                 found = self._find_prefix(meta.key.prefix_hash)
-                if found is not None:
-                    tier, storage_id, stored_meta = found
-                    content_hits.append(RemoteHit(tier, stored_meta, storage_id,
-                                                  start, True))
-                    break
-                self.index.remove_content(meta.key.prefix_hash)
+                if found is None:
+                    self.index.remove_content(meta.key.prefix_hash)
+                    continue
+                candidates.append((found, meta))
+            if not candidates:
+                continue
+            
+            usable = [(found, meta) for found, meta in candidates
+                      if not self.spec or meta.lookahead == seq.token_ids[end]]
+            (tier, storage_id, stored_meta), meta = usable[0] if usable else candidates[0]
+            if not usable:
+                seq.eagle_ranges.append((end - 1, end))
+            content_hits.append(RemoteHit(tier, meta, storage_id, start, True))
         if len(content_hits) >= self.nonprefix_min_chunks:
             plan.remote.extend(content_hits)
             plan.recompute.extend((hit.destination, hit.destination + self.chunk_size)
@@ -228,4 +261,6 @@ class KVCacheManager:
         token_ids = seq.block(i)
         h = seq.chunk_hashes[(i + 1) * self.chunks_per_block - 1]
         key = CacheKey(self.model_uid, h, hash_tokens(token_ids), len(token_ids))
-        self.index.insert(key, seq.block_table[i], token_ids)
+        end = (i + 1) * self.block_size
+        lookahead = seq.token_ids[end] if end < len(seq.token_ids) else -1
+        self.index.insert(key, seq.block_table[i], token_ids, lookahead)

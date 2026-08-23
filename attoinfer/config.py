@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 from dataclasses import dataclass
 from transformers import AutoConfig
@@ -47,6 +48,7 @@ class Config:
     tree_size: int = 60             # pruned draft-tree nodes
     min_draft_length: int = 8       # minimum length of the sequence draft
     substitute_path: str | None = None    # quantized intermediate model
+    bundle_nbytes: int = 0          # per-chunk bytes of one cache entry; gains the EAGLE payload in spec modes
 
     def __post_init__(self):
         assert os.path.isdir(self.model)
@@ -71,7 +73,6 @@ class Config:
         assert self.spec_mode != "hier" or self.substitute_path is not None
         assert self.ea_num_iter >= 1 and self.ea_topk_per_iter >= 1
         assert self.spec_mode == "none" or self.max_num_batched_tokens >= self.max_model_len
-        assert self.spec_mode == "none" or self.cpu_cache_gb == 0.0
         assert self.substitute_path is None or os.path.isdir(self.substitute_path)
         assert self.substitute_path is None or self.weight_offload_gb or self.vram_budget_gb, \
             "the substitute only replaces offloaded layers, so offloading must be active"
@@ -85,6 +86,17 @@ class Config:
         if self.kv_storage_codec != "none":
             assert self.kvcache_chunk_size % GROUP_SIZE == 0
             assert head_dim % GROUP_SIZE == 0
+
+        self.bundle_nbytes = self.chunk_nbytes
+        if self.spec_mode != "none":
+            self.bundle_nbytes += self._eagle_chunk_nbytes(head_dim)
+
+    def _eagle_chunk_nbytes(self, head_dim: int) -> int:
+        with open(os.path.join(self.eagle_path, "config.json")) as f:
+            c = json.load(f)
+        kv_heads = c["num_key_value_heads"]
+        eagle_head_dim = c.get("head_dim") or c["hidden_size"] // c["num_attention_heads"]
+        return 2 * self.kvcache_chunk_size * kv_heads * eagle_head_dim * self.hf_config.dtype.itemsize
 
     @property
     def model_uid(self) -> str:
@@ -105,11 +117,22 @@ class Config:
 
     @property
     def cpu_cache_chunks(self) -> int:
-        return int(self.cpu_cache_gb * 2**30) // self.chunk_nbytes
+        return int(self.cpu_cache_gb * 2**30) // self.bundle_nbytes
 
     @property
     def disk_cache_chunks(self) -> int:
-        return int(self.disk_cache_gb * 2**30) // self.chunk_nbytes
+        return int(self.disk_cache_gb * 2**30) // self.bundle_nbytes
+
+    @property
+    def eagle_uid(self) -> str:
+        h = hashlib.sha256()
+        for name in sorted(os.listdir(self.eagle_path)):
+            path = os.path.join(self.eagle_path, name)
+            h.update(f"{name}:{os.path.getsize(path)}".encode())
+            if os.path.isfile(path):
+                with open(path, "rb") as f:
+                    h.update(f.read(1 << 16))
+        return h.hexdigest()[:16]
 
     @property
     def spec_width(self) -> int:

@@ -38,8 +38,14 @@ class SpecPipeline:
         sampled = runner.sampler(runner.model.compute_logits(hidden), runner.prepare_sample(seqs))
         embed_ids = torch.roll(input_ids, -1)
         embed_ids[boundaries] = sampled
-        self.feature = self.drafter.advance(runner.model.model.aux_hidden_states, embed_ids,
-                                            positions, boundaries)
+        context = get_context()
+        aux = runner.model.model.aux_hidden_states
+        if context.source_rows is not None:
+            self.feature = self.drafter.advance(aux, embed_ids[context.source_rows],
+                                                positions[context.source_rows],
+                                                context.sample_indices)
+        else:
+            self.feature = self.drafter.advance(aux, embed_ids, positions, boundaries)
         return [[token] for token in sampled.tolist()]
 
     def _verify(self, seqs: list[Sequence]) -> list[list[int]]:

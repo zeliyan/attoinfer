@@ -32,6 +32,7 @@ class Sequence:
         self.block_table = []
         self.chunk_hashes: list[int] = []
         self.nonprefix_ranges: list[tuple[int, int]] = []
+        self.eagle_ranges: list[tuple[int, int]] = []
         self.cache_store_limit: int | None = None
         self.temperature = sampling_params.temperature
         self.max_tokens = sampling_params.max_tokens
@@ -108,6 +109,11 @@ class Sequence:
             del self.token_ids[-len(self.draft_token_ids):]
             self.num_tokens -= len(self.draft_token_ids)
         self.draft_token_ids.clear()
+
+    def reset_cache_state(self):
+        self.nonprefix_ranges.clear()
+        self.eagle_ranges.clear()
+        self.cache_store_limit = None
 
     def __getstate__(self):
         last_state = self.last_token if not self.is_prefill else self.token_ids
