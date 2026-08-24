@@ -38,7 +38,7 @@ class Offloader:
 
     def __init__(self, layers: nn.ModuleList, placement: Placement, num_buffers: int = 2):
         self.offloaded = placement.offloaded
-        num_buffers = min(num_buffers, len(self.offloaded))
+        self.num_buffers = num_buffers = min(num_buffers, len(self.offloaded))
         self.layer_bytes = sum(p.numel() * p.element_size()
                                for p in layers[self.offloaded[0]].parameters())
         self.buffers = [torch.empty(self.layer_bytes, dtype=torch.uint8, device="cuda")
@@ -47,7 +47,10 @@ class Offloader:
         self.host: dict[int, torch.Tensor] = {}
         self.slots: dict[int, torch.Tensor] = {}
         self.events: dict[int, torch.cuda.Event] = {}
-        self.chain: dict[int, list[int]] = {}
+        self.order = {layer_id: i for i, layer_id in enumerate(self.offloaded)}
+        self.entry = max(0, self.offloaded[0] - 1)
+        self.issued = 0
+        self.primed = False
 
         for i, layer_id in enumerate(self.offloaded):
             host = _host_buffers.pop(layer_id, None)
@@ -62,22 +65,37 @@ class Offloader:
             self.host[layer_id] = host
             self.slots[layer_id] = buffer
             self.events[layer_id] = torch.cuda.Event()
-            self.chain.setdefault(max(0, layer_id - 1), []).append(layer_id)
 
-        for layer_id in set(self.chain) | set(self.slots):
+        for layer_id in {self.entry, *self.offloaded}:
             layers[layer_id].offloader = self
 
-    def prefetch(self, layer_ids: list[int]) -> None:
+    def prefetch(self, count: int) -> None:
+        count = min(count, len(self.offloaded))
+        if count <= self.issued:
+            return
         self.stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(self.stream):
-            for layer_id in layer_ids:
+            while self.issued < count:
+                layer_id = self.offloaded[self.issued]
                 self.slots[layer_id].copy_(self.host[layer_id], non_blocking=True)
                 self.events[layer_id].record(self.stream)
+                self.issued += 1
+
+    def prime(self) -> None:
+        self.issued = 0
+        self.prefetch(self.num_buffers)
+        self.primed = True
+
+    def rewind(self) -> None:
+        if self.primed:
+            self.primed = False
+        else:
+            self.issued = 0
 
     def step(self, layer_id: int) -> None:
-        targets = self.chain.get(layer_id)
-        if targets is not None:
-            self.prefetch(targets)
+        if layer_id == self.entry:
+            self.rewind()
+        self.prefetch(self.order.get(layer_id, 0) + self.num_buffers)
         event = self.events.get(layer_id)
         if event is not None:
             torch.cuda.current_stream().wait_event(event)

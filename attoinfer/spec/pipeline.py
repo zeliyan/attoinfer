@@ -2,17 +2,19 @@ import torch
 
 from attoinfer.engine.sequence import Sequence
 from attoinfer.spec.eagle import Eagle3Drafter, Eagle3Head
-from attoinfer.spec.verify import accept, move_kv
+from attoinfer.spec.verify import accept, move_kv, slot_of
 from attoinfer.utils.context import get_context, set_context
 
 
 class SpecPipeline:
 
-    def __init__(self, runner, head: Eagle3Head, drafter: Eagle3Drafter, eagle_kv_cache):
+    def __init__(self, runner, head: Eagle3Head, drafter: Eagle3Drafter, eagle_kv_cache,
+                 filter=None):
         self.runner = runner
         self.head = head
         self.drafter = drafter
         self.eagle_kv_cache = eagle_kv_cache
+        self.filter = filter
         self.accepted_tokens = 0
         self.verify_steps = 0
 
@@ -22,13 +24,17 @@ class SpecPipeline:
 
     @torch.inference_mode()
     def step(self, seqs: list[Sequence], is_prefill: bool) -> list[list[int]]:
-        outputs = self._prefill(seqs) if is_prefill else self._verify(seqs)
+        if is_prefill:
+            outputs = self._prefill(seqs)
+        elif self.filter is None:
+            outputs = self._verify(seqs)
+        else:
+            outputs = self._verify_sequence(seqs)
         self._expand(seqs, outputs)
         return outputs
 
     def _slot(self, seq: Sequence, position: int) -> int:
-        block_size = self.runner.block_size
-        return seq.block_table[position // block_size] * block_size + position % block_size
+        return slot_of(seq, position, self.runner.block_size)
 
     def _prefill(self, seqs: list[Sequence]) -> list[list[int]]:
         runner = self.runner
@@ -90,6 +96,50 @@ class SpecPipeline:
                       advance_slots, lengths, last)
         return outputs
 
+    def _verify_sequence(self, seqs: list[Sequence]) -> list[list[int]]:
+        runner = self.runner
+        drafts = self.filter.filter(seqs)
+        last = [seq.num_committed_tokens - 1 for seq in seqs]
+
+        input_ids, positions, slot_mapping, cu_q, cu_k = [], [], [], [0], [0]
+        for seq, tokens, m in zip(seqs, drafts, last):
+            end = m + 1 + len(tokens)
+            input_ids.extend([seq.last_token, *tokens])
+            positions.extend(range(m, end))
+            slot_mapping.extend(self._slot(seq, p) for p in range(m, end))
+            cu_q.append(cu_q[-1] + 1 + len(tokens))
+            cu_k.append(cu_k[-1] + end)
+        set_context(True, _int32(cu_q), _int32(cu_k), max(map(len, drafts)) + 1,
+                    max(cu_k[i + 1] - cu_k[i] for i in range(len(seqs))),
+                    _int32(slot_mapping), block_tables=runner.prepare_block_tables(seqs),
+                    sample_indices=torch.arange(cu_q[-1], device="cuda"))
+        hidden = runner.model(_int64(input_ids), _int64(positions))
+        argmax = runner.model.compute_logits(hidden).argmax(-1).tolist()
+
+        outputs, accepted = [], []
+        aux_rows, advance_ids, advance_positions, advance_slots, lengths = [], [], [], [], []
+        aux = runner.model.model.aux_hidden_states
+        for index, (seq, draft, m) in enumerate(zip(seqs, drafts, last)):
+            base = cu_q[index]
+            n = 0
+            while n < len(draft) and argmax[base + n] == draft[n]:
+                n += 1
+            tokens = draft[:n] + [argmax[base + n]]
+            aux_rows.extend(range(base, base + n + 1))
+            advance_ids.extend(tokens)
+            advance_positions.extend(range(m, m + len(tokens)))
+            advance_slots.extend(self._slot(seq, p) for p in range(m, m + len(tokens)))
+            lengths.append(len(tokens))
+            outputs.append(tokens)
+            accepted.append(n)
+            self.accepted_tokens += n
+        self.verify_steps += len(seqs)
+        self.filter.adapt(accepted)
+
+        self._advance(seqs, aux[_int64(aux_rows)], advance_ids, advance_positions,
+                      advance_slots, lengths, last)
+        return outputs
+
     def _advance(self, seqs, aux, token_ids, positions, slots, lengths, last):
         cu_q, cu_k = [0], [0]
         for m, length in zip(last, lengths):
@@ -102,6 +152,8 @@ class SpecPipeline:
                                             _int64([c - 1 for c in cu_q[1:]]))
 
     def _expand(self, seqs: list[Sequence], outputs: list[list[int]]) -> None:
+        if self.runner.offloader is not None:
+            self.runner.offloader.prime()
         base = _int64([seq.num_committed_tokens + len(tokens) - 1
                        for seq, tokens in zip(seqs, outputs)])
         scratch = _int32([seq.scratch_slots[:self.drafter.num_nodes] for seq in seqs])

@@ -120,13 +120,13 @@ class Sequence:
         return (self.num_tokens, self.num_committed_tokens, self.num_prompt_tokens,
                 self.num_cached_tokens, self.num_scheduled_tokens, self.block_table,
                 last_state, self.draft_token_ids, self.scratch_slots,
-                self.nonprefix_ranges, self.cache_store_limit)
+                self.nonprefix_ranges, self.eagle_ranges, self.cache_store_limit)
 
     def __setstate__(self, state):
         (self.num_tokens, self.num_committed_tokens, self.num_prompt_tokens,
          self.num_cached_tokens, self.num_scheduled_tokens, self.block_table,
          last_state, self.draft_token_ids, self.scratch_slots,
-         self.nonprefix_ranges, self.cache_store_limit) = state
+         self.nonprefix_ranges, self.eagle_ranges, self.cache_store_limit) = state
         if isinstance(last_state, list):
             self.token_ids = last_state
             self.last_token = self.token_ids[-1]

@@ -19,6 +19,10 @@ def accept(trees: list[SeqTree], argmax: list[list[int]]) -> list[tuple[list[int
     return result
 
 
+def slot_of(seq, position: int, block_size: int) -> int:
+    return seq.block_table[position // block_size] * block_size + position % block_size
+
+
 def move_kv(kv_cache: torch.Tensor, source: list[int], destination: list[int]) -> None:
     if not source:
         return

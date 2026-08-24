@@ -51,10 +51,11 @@ def build_substitute(target: nn.Module, placement: Placement, quant_path: str,
             memo[id(offloader)] = offloader
 
     model = copy.deepcopy(target, memo)
+    for layer in model.model.layers:
+        layer.offloader = None
     shards = _read(quant_path, placement.offloaded)
     for layer_id in placement.offloaded:
         layer = model.model.layers[layer_id]
-        layer.offloader = None
         base = f"model.layers.{layer_id}"
         for parent, child, names in TARGETS:
             setattr(getattr(layer, parent), child,

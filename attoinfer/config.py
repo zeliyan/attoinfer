@@ -72,6 +72,9 @@ class Config:
         assert self.eagle_path is None or os.path.isdir(self.eagle_path)
         assert self.spec_mode != "hier" or self.substitute_path is not None
         assert self.ea_num_iter >= 1 and self.ea_topk_per_iter >= 1
+        assert self.min_draft_length >= 1
+        assert self.ea_num_iter + self.max_draft_length <= 64, \
+            "the substitute's autoregressive tail shares one u64 visibility mask"
         assert self.spec_mode == "none" or self.max_num_batched_tokens >= self.max_model_len
         assert self.substitute_path is None or os.path.isdir(self.substitute_path)
         assert self.substitute_path is None or self.weight_offload_gb or self.vram_budget_gb, \
@@ -142,6 +145,10 @@ class Config:
     @property
     def spec_num_nodes(self) -> int:
         return self.spec_width * self.ea_num_iter
+
+    @property
+    def max_draft_length(self) -> int:
+        return self.min_draft_length + self.ea_num_iter
 
     @property
     def kv_bytes_per_token(self) -> int:

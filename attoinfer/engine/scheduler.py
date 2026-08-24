@@ -38,6 +38,9 @@ class Scheduler:
         # scratch slots that never join the prefix index
         self.spec_nodes = config.spec_num_nodes if config.spec_mode != "none" else 0
         self.spec_extra = config.ea_num_iter if config.spec_mode != "none" else 0
+        if config.spec_mode == "hier":
+            self.spec_nodes += config.max_draft_length
+            self.spec_extra = config.max_draft_length
         self.spec_blocks = -(-self.spec_nodes // self.block_size) if self.spec_nodes else 0
 
     def is_finished(self):

@@ -213,7 +213,12 @@ class ModelRunner:
             draft_attn.attn.k_cache = self.eagle_kv_cache[0]
             draft_attn.attn.v_cache = self.eagle_kv_cache[1]
             from attoinfer.spec.pipeline import SpecPipeline
-            self.spec = SpecPipeline(self, self.eagle_head, self.drafter, self.eagle_kv_cache)
+            tree_filter = None
+            if config.spec_mode == "hier":
+                from attoinfer.spec.filter import QuantTreeFilter
+                tree_filter = QuantTreeFilter(self, config)
+            self.spec = SpecPipeline(self, self.eagle_head, self.drafter, self.eagle_kv_cache,
+                                     tree_filter)
         if config.cpu_cache_chunks:
             from attoinfer.kvcache.codec import codec_nbytes
             from attoinfer.kvcache.transfer import KVTransferBundle, SharedPool
